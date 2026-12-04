@@ -207,6 +207,25 @@ def main():
         state.model_ready = True
         check(errmod.mlx_ready(base_url) is True,
               "mlx_ready ignored /health's model_ready=true")
+        state.model_ready = False
+        state.preload_failures = {
+            "text_generation": {
+                "model": "mock/model",
+                "error": "Model type inkling2_loop not supported",
+            }
+        }
+        ready, failure = errmod.mlx_state(base_url)
+        check(ready is False and "inkling2_loop" in failure,
+              "mlx_state did not surface /health's preload_failures")
+        failed_out = io.StringIO()
+        with contextlib.redirect_stderr(failed_out):
+            got_ready = errmod.wait_mlx_ready(base_url, "mock/model", timeout=1)
+        check(got_ready is False, "wait_mlx_ready ignored the preload failure")
+        check("failed to load" in failed_out.getvalue(),
+              "preload failure was not reported: " + failed_out.getvalue())
+        check("err update --deps" in failed_out.getvalue(),
+              "preload failure did not name the mlx-vlm remedy")
+        state.preload_failures = None
         state.model_ready = None
         ok("readiness + error body parsing")
 
@@ -303,6 +322,16 @@ def main():
             "prior turn not replayed as history",
         )
         check(read(suggest_file) == "ls -la", "suggested command not written")
+        # The prompt counter is the latest request's size, not the sum of every
+        # request: each request re-sends the history, so adding those totals
+        # would count the same prompt again on every turn.
+        sess_now = json.loads(read(session_file(sid)))
+        check(int(read(tokens_file).strip()) == 10,
+              "token file should hold the latest context, not the cumulative sum")
+        check(sess_now["tokens"] == 52,
+              f"session should keep cumulative usage, got {sess_now['tokens']}")
+        check(sess_now["context_tokens"] == 10,
+              "session should record the latest context size")
         ok("ask mode + history + suggestion")
 
         # ── a suggestion that would leave zsh at dquote> is repaired ──

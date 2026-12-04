@@ -56,7 +56,7 @@ err                            the menu (bare)
 err -h                         the menu as well
 err help                       the menu, typed
 
-err // 0.603.0-rc1 // local MLX LLM runner
+err // 0.603.0-rc2 // local MLX LLM runner
 
 Available commands:
        err 'question'         ask a question
@@ -75,7 +75,7 @@ Available commands:
        err config             edit the config file
        err reset              restore the shipped config (old one kept as .bak)
        err cleanup            clear cached state
-       err update             update err to the latest release
+       err update             update err (--deps: mlx-vlm too)
        err doctor             check the install
        err uninstall          remove err
 ```
@@ -204,6 +204,10 @@ err owns the full local-model lifecycle:
   curl install refreshes its own `~/.err` snapshot in place. State, config and
   weights are untouched. The shell that ran it still holds the old launcher, so
   err says to open a new terminal (or run `reload`) when the version changed.
+  `err update --deps` additionally refreshes the mlx-vlm tool env — the fix for
+  a model that needs a newer runtime (the installer itself never reinstalls an
+  existing tool env).
+
 ### The Apple model is a model choice too
 
 The on-device Apple Foundation Model appears in the same menus as `apple-fm`:

@@ -1,4 +1,4 @@
-# err v0.603.0-rc1 — internal contract
+# err v0.603.0-rc2 — internal contract
 
 Single source of truth for the seams between the three layers. Read before editing
 `err-launcher.zsh`, `err.py`, or `err-models.zsh`.
@@ -22,7 +22,7 @@ Single source of truth for the seams between the three layers. Read before editi
 | `err-models.zsh` | ported marv-mlx engine, run as a subprocess | `zsh err-models.zsh <verb> [args]` |
 | `lib/err-helpers.zsh` | engine helpers (sourced by `err-models.zsh` only) | `_err_*` |
 | `$ERR_STATE_DIR/err.conf` | the one config (seeded from the repo `err.conf`; `err config` opens it) | key = value |
-| `VERSION` | `0.603.0-rc1` | |
+| `VERSION` | `0.603.0-rc2` | |
 
 `ERR_STATE_DIR` defaults to `$HOME/.cache/err`. `~/.cache/marv` is the marv
 harness's and is never written by err; a first-run migration copies err's own
@@ -113,7 +113,7 @@ them to the user message depending on the exit code.
 | `_ERR_LAST_FRESH` | `1` while the last command has not been explained/asked about |
 | `_ERR_SESSION_ID` | uuid, one per shell, minted by the launcher |
 | `_ERR_SUGGEST_FILE` | err.py writes the recommended command here (or nothing) |
-| `_ERR_TOKENS_FILE` | err.py writes the current session's cumulative token count here |
+| `_ERR_TOKENS_FILE` | err.py writes the current context size here: the most recent request's `total_tokens`. It is not cumulative usage — every request re-sends the history, so summing those totals would count the same prompt again every turn. The session file keeps that sum separately in `tokens`. |
 | `_ERR_TURNS_FILE` | err.py writes the current session's turn count here; `new`/`clear` publish `0`, `resume` publishes the resumed session's totals |
 | `_ERR_SESSION_ID_FILE` | err.py writes the *new* id here after `new` / `resume N` (a child cannot mutate the shell), one line; the launcher reads it back |
 
@@ -240,9 +240,13 @@ ages old drafts out. Empty session files from older versions are hidden from
 ```json
 {"id":"…","created_at":0,"last_used":0,"pid":0,"tty":"…","cwd":"…",
  "title":"…","turns":[{"q":"…","a":"…","cmd":"…","exit":0,"tokens":0}],
- "tokens":0}
+ "tokens":0,"context_tokens":0}
 ```
 
+* `tokens` — cumulative usage: every request's `total_tokens` added up.
+  `context_tokens` — the most recent request's total, i.e. the conversation
+  size the next turn carries. `RPROMPT` shows `context_tokens`; session files
+  written before this field existed derive it from `turns[-1].tokens`.
 * `title` — first line of the session, redacted, truncated to 60 chars, shown by
   `err resume`. For an explain turn it is `explain: <command>`; for an ask turn
   it is the question. (`turns[].q` follows the same split: the question for ask

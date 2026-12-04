@@ -5,6 +5,42 @@ All notable changes to err are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.603.0-rc2] - 2026-12-04
+
+### Fixed
+
+- **The prompt counter shows the conversation's context size, not cumulative
+  usage.** Each request re-sends the history, so adding every request's
+  `total_tokens` counted the same prompt again every turn and the prompt grew
+  far faster than the conversation. `_ERR_TOKENS_FILE` now carries the latest
+  request's total (`context_tokens` in the session file); `tokens` remains the
+  cumulative sum for accounting, and old session files heal from their last
+  turn.
+- **A failed model preload no longer looks like a 20-minute load.** mlx-vlm
+  keeps `/v1/models` and `/health` alive after a preload failure, so err read
+  `model_ready:false` as "still loading". It now treats a non-empty
+  `preload_failures` as a hard failure, prints the recorded error (and the log
+  tail when present) and kills the broken server. The common cause — a model
+  newer than mlx-vlm (for example
+  `inkling2_loop`, added in mlx-vlm 0.8.1) — gets an explicit remedy:
+  `err update --deps`.
+- **`err remove` with no model works.** The multi-select picker stored its
+  label→id map with a quoted associative subscript, so zsh kept the quotes as
+  part of the key; the lookup missed and the whole menu row was passed as the
+  model id (`err: not installed: err remove …`). Enter on a multi-select row
+  with nothing space-marked also cancelled silently; it now submits the
+  cursor row. Esc still cancels.
+- **`err info` / `err doctor` show the installed mlx-vlm version.** The old
+  lookup expected a pinned `mlx-vlm==x.y.z` in `uv-receipt.toml`, which uv does
+  not write; it now reads the tool env's `dist-info`.
+
+### Added
+
+- **`err update --deps`** also refreshes the mlx-vlm tool env
+  (`uv tool install --upgrade mlx-vlm --with jinja2`) and reinstalls err's APC
+  sitecustomize. The regular installer still never touches an existing tool
+  env, so this is opt-in.
+
 ## [0.603.0-rc1] - 2026-11-28
 
 ### Added

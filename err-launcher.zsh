@@ -97,10 +97,10 @@ if [[ -n "${ZSH_VERSION:-}" ]]; then
   autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook zshexit _err_cleanup_scratch
 fi
 
-# Turn / token facts for RPROMPT. Updated after every err call, so the prompt
-# costs no fork (a per-prompt command substitution would). Preserved across a
-# re-source: resetting them to 0 while the prompt still shows the old counts is
-# how the counter used to freeze.
+# Turn count / current context size for RPROMPT. Updated after every err call,
+# so the prompt costs no fork (a per-prompt command substitution would).
+# Preserved across a re-source: resetting them to 0 while the prompt still
+# shows the old counts is how the counter used to freeze.
 typeset -g _ERR_TURNS="${_ERR_TURNS:-0}"
 typeset -g _ERR_TOKENS="${_ERR_TOKENS:-0}"
 typeset -g _ERR_RPROMPT_OWNED="${_ERR_RPROMPT_OWNED:-0}"
@@ -223,8 +223,10 @@ _err_py() {
   newid="$(<"$_ERR_SESSION_FILE" 2>/dev/null | head -1 | tr -d '[:space:]')"
   [[ -n "$newid" && "$newid" != "$_ERR_SESSION_ID" ]] && _ERR_SESSION_ID="$newid"
 
-  # Token/turn total for the prompt: err.py publishes the current session's
-  # counters, so `new` resets them and `resume` adopts the resumed session's.
+  # Context size / turn count for the prompt: err.py publishes the current
+  # session's counters, so `new` resets them and `resume` adopts the resumed
+  # session's. The token value is the latest request's total, not cumulative
+  # spend — see session_context_tokens() in err.py.
   local tok
   tok="$(<"$_ERR_TOKENS_FILE" 2>/dev/null | head -1 | tr -dc '0-9')"
   [[ -n "$tok" ]] && _ERR_TOKENS="$tok"

@@ -195,6 +195,51 @@ _out=$(engine_rows dump remove 2>&1)
 contains "err remove $FAKE_MODEL" "$_out" "err remove offers the installed model"
 not_contains "apple-fm" "$_out" "apple-fm cannot be removed"
 
+print "remove picker"
+# The multi-select picker must map the highlighted row back to the model id.
+# Enter with no space-marks is the common "just remove the selected row" path;
+# a quoted map subscript used to make that row look like a model called
+# "err remove <id>".
+_out=$({ no_servers; printf '\rn' | script -q /dev/null \
+  zsh "$REPO/err-models.zsh" remove; } 2>&1)
+contains "Delete 1 model(s) permanently?" "$_out" \
+  "enter selects the highlighted remove row"
+not_contains "not installed: err remove" "$_out" \
+  "the picked row is mapped back to the model id"
+_out=$({ no_servers; printf ' \rn' | script -q /dev/null \
+  zsh "$REPO/err-models.zsh" remove; } 2>&1)
+contains "Delete 1 model(s) permanently?" "$_out" \
+  "a space-marked remove row is selected"
+not_contains "not installed: err remove" "$_out" \
+  "a marked row is mapped back to the model id"
+
+print "failed preload"
+# mlx-vlm keeps listening after a failed preload, so waiting on /health's
+# model_ready alone would spin for 20 minutes. The failure must be reported
+# and the broken server killed promptly.
+_FAILBIN="$_TMP/failbin"
+mkdir -p "$_FAILBIN"
+cat > "$_FAILBIN/mlx_vlm.server" <<'EOF'
+#!/bin/sh
+echo "Failed to pre-load text generation model: Model type inkling2_loop not supported." >&2
+sleep 2
+EOF
+cat > "$_FAILBIN/curl" <<'EOF'
+#!/bin/sh
+case "$*" in
+  */health*)
+    printf '%s\n' '{"model_ready":false,"preload_in_progress":false,"preload_failures":{"text_generation":{"model":"mock-org/Fake-4bit","error":"Model type inkling2_loop not supported"}}}'
+    exit 0 ;;
+esac
+exit 1
+EOF
+chmod +x "$_FAILBIN/mlx_vlm.server" "$_FAILBIN/curl"
+_out=$({ no_servers; PATH="$_FAILBIN:$PATH" \
+  zsh "$REPO/err-models.zsh" run "$FAKE_MODEL"; } 2>&1)
+contains "failed to load" "$_out" "a failed preload aborts instead of spinning"
+contains "err update --deps" "$_out" "the failure names the mlx-vlm remedy"
+not_contains "timed out waiting" "$_out" "the failure did not wait out the timeout"
+
 print "download"
 # The catalog picker's "type an id" sentinel is a menu value, not a repo: it
 # must be prompted for, never downloaded literally (`err download __hf_id__`
@@ -369,6 +414,16 @@ cp "$REPO"/lib/*.zsh "$REPO"/lib/*.py "$_UPD/lib/" 2>/dev/null
 for _t in uvx mlx_vlm.server curl; do
   printf '#!/bin/sh\nexit 0\n' > "$_UPD/bin/$_t"
 done
+# uv records what `err update --deps` asked it to do; its tool dir is made up
+# so the version lookup never reads the host's real tool env.
+cat > "$_UPD/bin/uv" <<EOF
+#!/bin/sh
+echo "uv \$*" >> "$_UPD/calls"
+case "\$*" in
+  "tool dir") echo "$_UPD/tools" ;;
+esac
+exit 0
+EOF
 # git records its argv, reports a remote/branch, and "pulls" a new VERSION.
 cat > "$_UPD/bin/git" <<EOF
 #!/bin/sh
@@ -425,6 +480,16 @@ _calls=$(<"$_UPD/calls")
 not_contains "pull --ff-only" "$_calls" "a managed install never runs git"
 contains "ERR_DIR=$_UPD" "$_calls" "install.sh is pointed at the existing install"
 contains "is up to date" "$_out" "an unchanged version says so"
+
+# `--deps` is the explicit opt-in for refreshing the model runtime. A plain
+# update must never touch an existing tool env.
+_out=$(_upd update)
+not_contains "uv tool install" "$(<"$_UPD/calls")" \
+  "a plain update leaves mlx-vlm alone"
+_out=$(_upd update --deps)
+contains "uv tool install --upgrade mlx-vlm --with jinja2" "$(<"$_UPD/calls")" \
+  "--deps refreshes the mlx-vlm tool env"
+contains "mlx-vlm" "$_out" "--deps reports the runtime update"
 
 # A failed download must fail loudly, not report success.
 cat > "$_UPD/bin/curl" <<'EOF'

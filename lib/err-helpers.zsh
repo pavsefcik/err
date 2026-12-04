@@ -618,6 +618,21 @@ _err_mlx_python() {
   command -v python3
 }
 
+# Installed mlx-vlm version, from the tool env's dist-info. uv writes an
+# unpinned receipt (`{ name = "mlx-vlm" }`), so the receipt cannot answer this.
+# No python startup, no network: `err info` and doctor stay fast.
+_err_mlx_version() {
+  local tools_dir sp meta ver
+  tools_dir="$(uv tool dir 2>/dev/null)"
+  [[ -n "$tools_dir" && -d "$tools_dir" ]] || tools_dir="$HOME/.local/share/uv/tools"
+  sp=( "$tools_dir"/mlx-vlm/lib/python*/site-packages/mlx_vlm-*.dist-info(N) )
+  (( ${#sp[@]} )) || return 1
+  meta="${sp[1]}/METADATA"
+  [[ -r "$meta" ]] || return 1
+  ver=$(sed -n 's/^Version:[[:space:]]*//p' "$meta" | head -n 1)
+  [[ -n "$ver" ]] && print -r -- "$ver"
+}
+
 # Download one model repo without loading it. The old path called
 # mlx_vlm.utils.load(), which materializes the whole checkpoint in RAM — fine for
 # a 4B model, fatal for a 35B MoE on a 16/18 GB Mac. snapshot_download only

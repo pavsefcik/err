@@ -236,6 +236,48 @@ def question_prefix() -> str:
     return _prefix(QUESTION_PREFIX, _QUESTION_ACCENT)
 
 
+def mlx_health(base_url: str):
+    """Parsed /health body, or None when the server has no health endpoint."""
+    try:
+        req = urllib.request.Request(f"{base_url}/health", method="GET")
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def mlx_preload_failure(data) -> str:
+    """The first startup-preload error in a /health body, or "".
+
+    mlx-vlm keeps serving after a preload failure (the model is simply not
+    there), so /v1/models still answers 200. Without this distinction the
+    caller polls a server that can never become ready.
+    """
+    if not isinstance(data, dict):
+        return ""
+    failures = data.get("preload_failures")
+    if not isinstance(failures, dict) or not failures:
+        return ""
+    for item in failures.values():
+        if isinstance(item, dict) and item.get("error"):
+            return str(item["error"])
+    return "startup preload failed"
+
+
+def mlx_state(base_url: str) -> tuple:
+    """(ready, failure) for a server. failure is "" while it is still loading."""
+    data = mlx_health(base_url)
+    if data is None:
+        return health_ok(base_url), ""
+    failure = mlx_preload_failure(data)
+    if failure:
+        return False, failure
+    if "model_ready" in data:
+        return bool(data.get("model_ready")), ""
+    return True, ""
+
+
 def mlx_ready(base_url: str) -> bool:
     """True once the server can answer a chat request, not merely listen.
 
@@ -244,30 +286,50 @@ def mlx_ready(base_url: str) -> bool:
     the real state; a server without /health (fm, another OpenAI server)
     falls back to plain liveness so this never becomes a false negative.
     """
-    try:
-        req = urllib.request.Request(f"{base_url}/health", method="GET")
-        with urllib.request.urlopen(req, timeout=2) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except Exception:
-        return health_ok(base_url)
-    if isinstance(data, dict) and "model_ready" in data:
-        return bool(data.get("model_ready"))
-    return True
+    return mlx_state(base_url)[0]
+
+
+# A newer model than the installed mlx-vlm is the common cause of a preload
+# failure ("Model type inkling2_loop not supported" / a missing mlx_vlm
+# module). Name the one command that fixes it instead of making the user
+# infer it from a traceback.
+MLX_UNSUPPORTED_RE = re.compile(
+    r"(model type .*not supported|unsupported (model|architecture)|"
+    r"no module named ['\"]?mlx_vlm)",
+    re.IGNORECASE,
+)
+
+
+def mlx_upgrade_hint(failure: str) -> None:
+    if failure and MLX_UNSUPPORTED_RE.search(failure):
+        print("err: this model needs a newer mlx-vlm — update it: err update --deps",
+              file=sys.stderr)
 
 
 def wait_mlx_ready(base_url: str, model: str, timeout: float = 900.0) -> bool:
     """Wait out mlx-vlm's startup preload instead of failing on it."""
-    if mlx_ready(base_url):
+    ready, failure = mlx_state(base_url)
+    if ready:
         return True
+    if failure:
+        print("err: %s failed to load — %s" % (model, failure), file=sys.stderr)
+        mlx_upgrade_hint(failure)
+        return False
     spinner = Spinner("starting %s on %s" % (model, base_url))
     spinner.announce()
     deadline = time.time() + timeout
     while time.time() < deadline:
         spinner.tick()
         time.sleep(0.5)
-        if mlx_ready(base_url):
+        ready, failure = mlx_state(base_url)
+        if ready:
             spinner.stop("ready %s on %s" % (model, base_url))
             return True
+        if failure:
+            spinner.stop()
+            print("err: %s failed to load — %s" % (model, failure), file=sys.stderr)
+            mlx_upgrade_hint(failure)
+            return False
     spinner.stop()
     return False
 
@@ -901,6 +963,23 @@ def _safe_int(value, default: int = 0) -> int:
         return default
 
 
+def session_context_tokens(sess: dict) -> int:
+    """The most recent request's total = the conversation's current size.
+
+    `sess["tokens"]` is cumulative usage: every request re-sends the history,
+    so adding those totals counts the same prompt again on each turn. The
+    prompt counter wants what the *next* request will carry, which is the last
+    turn's `tokens`. Session files written before `context_tokens` existed
+    derive it from their last turn.
+    """
+    if "context_tokens" in sess:
+        return _safe_int(sess.get("context_tokens", 0))
+    turns = sess.get("turns") or []
+    if turns:
+        return _safe_int(turns[-1].get("tokens", 0))
+    return 0
+
+
 def default_session(sid: str) -> dict:
     now = int(time.time())
     return {
@@ -912,7 +991,11 @@ def default_session(sid: str) -> dict:
         "cwd": os.getcwd(),
         "title": "",
         "turns": [],
+        # Cumulative usage: every request's prompt+completion added up.
         "tokens": 0,
+        # The most recent request's total, i.e. the size of the conversation
+        # the next turn will carry. This is what the RPROMPT shows.
+        "context_tokens": 0,
     }
 
 
@@ -943,6 +1026,7 @@ def load_session(sid: str):
         data.setdefault("title", "")
         data.setdefault("turns", [])
         data.setdefault("tokens", 0)
+        data.setdefault("context_tokens", session_context_tokens(data))
         return data
     return None
 
@@ -1009,6 +1093,9 @@ def load_all_sessions() -> list:
         # it is not something `err resume` should offer.
         if len(data.get("turns") or []) < SESSION_MIN_TURNS:
             continue
+        # Promote the old cumulative-only shape: `resume` saves this dict, so
+        # the next reader gets the explicit context value too.
+        data.setdefault("context_tokens", session_context_tokens(data))
         sessions.append(data)
     return sessions
 
@@ -1083,11 +1170,12 @@ def publish_session_state(sess: dict) -> None:
     """Mirror the current conversation's counters to the shell's files.
 
     The launcher cannot see a session dict, so the RPROMPT counter is driven by
-    these two files. `new` / `clear` must publish 0/0 and `resume` must publish
-    the resumed session's own totals — otherwise the prompt keeps showing the
-    session err just left.
+    these two files. The token value is the current context size (the latest
+    request's total), not the cumulative usage: re-counting the re-sent history
+    made the prompt grow far faster than the conversation. `new` / `clear`
+    publish 0/0 and `resume` adopts the resumed session's own numbers.
     """
-    write_tokens_file(_safe_int(sess.get("tokens", 0)))
+    write_tokens_file(session_context_tokens(sess))
     write_turns_file(len(sess.get("turns") or []))
 
 
@@ -1176,6 +1264,7 @@ def record_turn(sid: str, user_content: str, answer: str, cmd: str, exit_code: i
         sess["title"] = single_line(redact(title or _session_title(user_content, c)))[:60]
     sess["turns"].append({"q": q, "a": a, "cmd": c, "exit": exit_code, "tokens": tokens})
     sess["tokens"] = _safe_int(sess.get("tokens", 0)) + tokens
+    sess["context_tokens"] = _safe_int(tokens)
     sess["last_used"] = int(time.time())
     save_session(sess)
     publish_session_state(sess)
@@ -1732,6 +1821,7 @@ def cmd_clear() -> None:
     sess["turns"] = []
     sess["title"] = ""
     sess["tokens"] = 0
+    sess["context_tokens"] = 0
     sess["last_used"] = int(time.time())
     save_session(sess)
     publish_session_state(sess)

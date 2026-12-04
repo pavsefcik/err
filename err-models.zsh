@@ -504,16 +504,18 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
       spin=1
       _err_spin_tick 1 "loading $model on $url"
     fi
-    local i
+    local i ready lpid
     for i in {1..6000}; do   # ~ up to 20 min for large/quantized models
       (( spin )) && _err_spin_tick "$i" "loading $model on $url"
       if ! kill -0 "$pid" 2>/dev/null; then
         (( spin )) && printf '\r\033[K' >&2
         print -u2 "err: server exited while loading — last log lines:"
         tail -n 20 "$log" >&2
+        _err_mlx_upgrade_hint "$log" "$model"
         return 1
       fi
-      if _err_server_ready "$port"; then
+      _err_server_ready "$port"; ready=$?
+      if (( ready == 0 )); then
         (( spin )) && printf '\r\033[K' >&2
         _err_say "running: $model on $url"
         # One place arms the idle watchdog for an MLX server, whatever started
@@ -521,11 +523,31 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
         # its weights until `err stop` or a reboot.
         [[ "$idle" == keep ]] || _err_arm_watchdog "$port" "$pid" "$idle"
         return 0
+      elif (( ready == 2 )); then
+        # mlx-vlm keeps listening with no model after a failed preload. Waiting
+        # can never succeed, and leaving it up holds the weights (and makes the
+        # next `err run` think the model is still loading).
+        (( spin )) && printf '\r\033[K' >&2
+        local detail="${_ERR_SERVER_FAILURE:-}"
+        print -u2 "err: $model failed to load${detail:+ — $detail}"
+        if [[ -s "$log" ]]; then
+          print -u2 "     last log lines:"
+          tail -n 20 "$log" >&2
+        fi
+        _err_mlx_upgrade_hint "$log" "$model"
+        lpid=$(lsof -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null | head -n1)
+        kill "$pid" 2>/dev/null
+        [[ -n "$lpid" && "$lpid" != "$pid" ]] && kill "$lpid" 2>/dev/null
+        return 1
       fi
       sleep 0.2
     done
     (( spin )) && printf '\r\033[K' >&2
     print -u2 "err: timed out waiting for $model to serve — log: $log"
+    _err_mlx_upgrade_hint "$log" "$model"
+    lpid=$(lsof -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null | head -n1)
+    kill "$pid" 2>/dev/null
+    [[ -n "$lpid" && "$lpid" != "$pid" ]] && kill "$lpid" 2>/dev/null
     return 1
   }
 
@@ -925,7 +947,9 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
             for (( i=1; i<=n; i++ )); do
               (( ${marked[$i]:-0} )) && picked+=( "${rows[$i]}" )
             done
-            (( ${#picked[@]} )) || return 1
+            # Enter on the highlighted row with no space-marks selects it: a
+            # silent no-op reads as a broken menu. Esc is still the cancel.
+            (( ${#picked[@]} )) || picked=( "${rows[$((cursor+1))]}" )
             printf '%s\n' "${picked[@]}"
           else
             print -r -- "${rows[$((cursor+1))]}"
@@ -1286,17 +1310,50 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
     fi
   }
 
+  # mlx-vlm learns new architectures with each release; a model newer than the
+  # installed runtime fails preload with "Model type … not supported" or a
+  # missing mlx_vlm module. Name the one command that fixes it instead of
+  # leaving the user to infer it from a traceback.
+  _err_mlx_upgrade_hint() {  # log [model]
+    local log="$1" model="${2:-this model}" ver
+    local pattern="model type .*not supported|unsupported (model|architecture)|no module named ['\"]?mlx_vlm|requires? (a )?newer (version of )?mlx"
+    local detail="${_ERR_SERVER_FAILURE:-${_ERR_SERVER_HEALTH:-}}"
+    # The health body can name the failure before the log has flushed it, so
+    # check both. Both are set by the last _err_server_ready.
+    if ! grep -qiE "$pattern" "$log" 2>/dev/null \
+       && ! print -r -- "$detail" | grep -qiE "$pattern"; then
+      return 0
+    fi
+    ver=$(_err_mlx_version)
+    print -u2 "err: $model needs a newer mlx-vlm${ver:+ (installed $ver)}."
+    print -u2 "     update the runtime: err update --deps"
+    return 0
+  }
+
   # Wait until :11500 answers /v1/models. $1 = max seconds (default 600). A
   # model another shell launched keeps loading; this lets a second call wait for
   # it instead of trying to launch a second copy.
-  # True when the server on $1 can answer a chat request, not merely listen.
-  # mlx-vlm serves /v1/models while its startup preload still runs and 503s the
-  # first chat with `model_loading`, so readiness must come from /health's
-  # model_ready. Servers without /health (fm, another OpenAI server) fall back
-  # to plain liveness.
+  # 0 = ready, 1 = still loading. mlx-vlm serves /v1/models while its startup
+  # preload still runs and 503s the first chat with `model_loading`, so
+  # readiness must come from /health's model_ready. 2 = the preload failed:
+  # the server keeps listening with no model, so waiting can never succeed.
+  # Servers without /health (fm, another OpenAI server) fall back to liveness.
+  typeset -g _ERR_SERVER_HEALTH=""
+  typeset -g _ERR_SERVER_FAILURE=""
   _err_server_ready() {
     local port="$1" body
+    _ERR_SERVER_HEALTH=""
+    _ERR_SERVER_FAILURE=""
     if body=$(curl -fs --max-time 1 "http://127.0.0.1:$port/health" 2>/dev/null); then
+      _ERR_SERVER_HEALTH="$body"
+      case "$body" in
+        *'"preload_failures":{}'*|*'"preload_failures": {}'*|*'"preload_failures":null'*|*'"preload_failures": null'*) ;;
+        *'"preload_failures":{'*|*'"preload_failures": {'*)
+          _ERR_SERVER_FAILURE=$(print -r -- "$body" \
+            | sed -n 's/.*"error"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+            | head -n 1)
+          return 2 ;;
+      esac
       case "$body" in
         *'"model_ready":false'*|*'"model_ready": false'*|*'"preload_in_progress":true'*) return 1 ;;
       esac
@@ -1309,17 +1366,28 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
     local timeout="${1:-600}" model="${2:-the model}" port="${3:-11500}"
     local url="http://127.0.0.1:$port" deadline=$(( timeout * 5 ))
     _err_status_set "loading $model on $url"
-    local spin=0 i
+    local spin=0 i ready log
     if [[ -t 2 ]]; then
       spin=1
       _err_spin_tick 1 "loading $model on $url"
     fi
     for i in {1..$deadline}; do
       (( spin )) && _err_spin_tick "$i" "loading $model on $url"
-      if _err_server_ready "$port"; then
+      _err_server_ready "$port"; ready=$?
+      if (( ready == 0 )); then
         (( spin )) && printf '\r\033[K' >&2
         _err_say "running: $model on $url"
         return 0
+      elif (( ready == 2 )); then
+        (( spin )) && printf '\r\033[K' >&2
+        log="$log_dir/${model//\//_}-${port}.log"
+        print -u2 "err: $model failed to load${_ERR_SERVER_FAILURE:+ — $_ERR_SERVER_FAILURE}"
+        if [[ -s "$log" ]]; then
+          print -u2 "     last log lines:"
+          tail -n 20 "$log" >&2 2>/dev/null
+        fi
+        _err_mlx_upgrade_hint "$log" "$model"
+        return 1
       fi
       sleep 0.2
     done
@@ -1405,8 +1473,12 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
       local -a rows=()
       _ERR_PICK_MAP=()
       for id in "${ids[@]}"; do
-        rows+=( "err remove $id" )
-        _ERR_PICK_MAP["err remove $id"]="$id"
+        # The key must be a bare variable: `M["err remove $id"]=…` stores the
+        # quote characters as part of the key (zsh), so the lookup misses and
+        # the whole row gets used as the model id.
+        row="err remove $id"
+        rows+=( "$row" )
+        _ERR_PICK_MAP[$row]="$id"
       done
       picked=$(_err_pick --multi "${rows[@]}") || return 1
       [[ -z "$picked" ]] && return 1
@@ -1606,7 +1678,8 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
       row warn tools "missing: ${missing[*]}" "re-run install.sh"
       (( warnings++ ))
     else
-      row ok tools "uv, uvx, mlx_vlm.server"
+      local mver; mver=$(_err_mlx_version)
+      row ok tools "uv, uvx, mlx_vlm.server${mver:+ $mver}"
     fi
 
     # 9. disk
@@ -1741,14 +1814,11 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
     [[ -n "$kb" ]] && _err_fmt_bytes $(( kb * 1024 )) 2>/dev/null
   }
 
-  # The MLX backend, read off uv's receipt — never by starting python: `err
-  # info` must answer in milliseconds and work offline.
+  # The MLX backend label, read from the tool env's dist-info — never by
+  # starting python: `err info` must answer in milliseconds and work offline.
   _err_backend_label() {
-    local receipt="$(uv tool dir 2>/dev/null)/mlx-vlm/uv-receipt.toml" ver
-    if [[ -r "$receipt" ]]; then
-      ver=$(grep -oE 'mlx-vlm==[0-9][^"]*' "$receipt" 2>/dev/null | head -1)
-      ver="${ver#mlx-vlm==}"
-    fi
+    local ver
+    ver=$(_err_mlx_version)
     print -r -- "uv tool mlx-vlm${ver:+ $ver}"
   }
 
@@ -1829,18 +1899,51 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
   }
 
   # ── update ──────────────────────────────────────────────────────
+  # err update --deps — refresh mlx-vlm too. install.sh deliberately never
+  # reinstalls an existing tool env (the self-healing startup path depends on
+  # that), so a model converted for a newer mlx-vlm would otherwise need a
+  # manual uv command. This is the explicit escape hatch.
+  _err_update_mlx_vlm() {
+    command -v uv >/dev/null 2>&1 || {
+      print -u2 "err: uv is not on PATH — cannot update mlx-vlm"
+      return 1
+    }
+    local before after
+    before=$(_err_mlx_version)
+    _err_say "updating mlx-vlm${before:+ (installed $before)}"
+    if ! uv tool install --upgrade mlx-vlm --with jinja2; then
+      print -u2 "err: mlx-vlm update failed"
+      return 1
+    fi
+    after=$(_err_mlx_version)
+    if [[ "$after" != "$before" ]]; then
+      _err_say "mlx-vlm ${before:-?} -> ${after:-?}"
+    elif [[ -n "$after" ]]; then
+      _err_say "mlx-vlm $after is up to date"
+    else
+      _err_say "mlx-vlm update complete"
+    fi
+    # A reinstall drops the APC sitecustomize from the tool env; put it back so
+    # prefix caching keeps working for every launch, not just err's own.
+    _err_install_apc_sitecustomize "$_ERR_SRC_DIR/lib/err-apc-sitecustomize.py" 2>/dev/null || true
+    return 0
+  }
+
   # err update — bring err's own source up to date, then re-run the installer
   # so tools, hook and ~/.zshrc wiring land where a fresh install would put
   # them. State and config are never touched: they live in $state_dir, and the
-  # shipped err.conf only ever seeds a missing file.
+  # shipped err.conf only ever seeds a missing file. `--deps` also refreshes
+  # mlx-vlm, for models that need a newer runtime.
   _err_headless_update() {
-    local dir="$_ERR_SRC_DIR" before after
-    if (( $# )); then
+    local dir="$_ERR_SRC_DIR" before after deps=0
+    while (( $# )); do
       case "$1" in
-        -h|--help) print "usage: err update"; return 0 ;;
-        *) print -u2 "usage: err update"; return 2 ;;
+        --deps|--mlx) deps=1 ;;
+        -h|--help) print "usage: err update [--deps]"; return 0 ;;
+        *) print -u2 "usage: err update [--deps]"; return 2 ;;
       esac
-    fi
+      shift
+    done
     before=$(<"$dir/VERSION" 2>/dev/null | tr -d '[:space:]')
 
     if [[ -e "$dir/.git" ]]; then
@@ -1889,6 +1992,8 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
       fi
       rm -f "$tmp"
     fi
+
+    (( deps )) && { _err_update_mlx_vlm || return 1; }
 
     after=$(<"$dir/VERSION" 2>/dev/null | tr -d '[:space:]')
     if [[ "$after" != "$before" ]]; then
@@ -1962,7 +2067,7 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
     print -r -- "err config|edit the config file"
     print -r -- "err reset|restore the shipped config"
     print -r -- "err cleanup|clear cached state"
-    print -r -- "err update|update err to the latest release"
+    print -r -- "err update|update err (--deps: mlx-vlm too)"
     print -r -- "err doctor|check the install"
     print -r -- "err uninstall|remove err"
   }

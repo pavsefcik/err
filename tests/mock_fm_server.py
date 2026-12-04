@@ -20,6 +20,9 @@ class MockState:
         # first chat request(s) with 503 model_loading.
         self.model_ready = None
         self.loading_attempts = 0
+        # mlx-vlm keeps serving after a failed startup preload; /health then
+        # reports the reason and model_ready stays false.
+        self.preload_failures = None
 
 
 def make_handler(state):
@@ -39,11 +42,14 @@ def make_handler(state):
             if path == "/v1/models":
                 self._send_json(200, {"object": "list", "data": [{"id": "mock-model"}]})
             elif path == "/health" and state.model_ready is not None:
-                self._send_json(200, {
+                body = {
                     "status": "healthy",
                     "model_ready": state.model_ready,
                     "preload_in_progress": not state.model_ready,
-                })
+                }
+                if state.preload_failures is not None:
+                    body["preload_failures"] = state.preload_failures
+                self._send_json(200, body)
             else:
                 self._send_json(404, {"error": "not found"})
 
