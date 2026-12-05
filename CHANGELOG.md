@@ -5,6 +5,15 @@ All notable changes to err are documented here. Format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A bare launcher path in `~/.zshrc` is repaired, not left as a command.**
+  The migration used to replace a non-quoted launcher line with just the path,
+  losing `source`; zsh then tried to execute the non-executable file and `err`
+  disappeared with "permission denied". It now rewrites the path in place and
+  restores the canonical `test -f … && source …` line, with a regression test
+  for the bare, quoted and unquoted shapes.
+
 ## [0.603.0-rc2] - 2026-12-04
 
 ### Fixed

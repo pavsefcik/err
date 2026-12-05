@@ -94,29 +94,34 @@ _err_migrate_zshrc() {
   # Prefer the directory err.zsh exported at source time; fall back to $0.
   local src_dir="${_ERR_SRC_DIR:-${0:A:h}}"
   local target="$src_dir/err-launcher.zsh"
+  local canonical="test -f \"$target\" && source \"$target\""
   grep -qE '(ymlx|err)-launcher\.zsh' "$zshrc" 2>/dev/null || return 0
-  # Already pointing at the right path? Nothing to do (idempotent).
-  grep -qF "$target" "$zshrc" 2>/dev/null && \
-    ! grep -q '^# ymlx$' "$zshrc" 2>/dev/null && return 0
+  # Fast path only for the canonical line. A bare path matches `$target` but
+  # zsh tries to execute it (and fails with "permission denied" unless it is
+  # +x), so it has to be repaired, not skipped.
+  grep -qxF "$canonical" "$zshrc" 2>/dev/null && return 0
 
-  local tmp="$zshrc.err.tmp" line changed=0
+  local tmp="$zshrc.err.tmp" line newline changed=0
+  local esc="${target//\\/\\\\}"
+  esc="${esc//&/\\&}"; esc="${esc//\//\\/}"
   : > "$tmp"
   while IFS= read -r line || [[ -n "$line" ]]; do
+    newline="$line"
     if [[ "$line" == *ymlx-launcher.zsh* || "$line" == *err-launcher.zsh* ]]; then
-      # Rewrite the first quoted path so the surrounding line shape (comment,
-      # `source "…"`, indentation) is preserved.
-      if [[ "$line" == *\"*\"* ]]; then
-        local head="${line%%\"*}"  # text before the opening quote
-        local rest="${line#*\"}"   # text after the opening quote
-        local tail="${rest#*\"}"  # text after the closing quote
-        line="${head}\"${target}\"${tail}"
-      else
-        line="$target"
+      # Replace every launcher path token, quoted or bare, and keep the rest
+      # of the command (`test -f … && source …`, indentation, comments).
+      newline=$(print -r -- "$line" \
+        | sed -E "s/[^[:space:]\"']*(err|ymlx)-launcher\.zsh/$esc/g")
+      # A line that is only a path is the old migration's damage. Put the
+      # `source` back instead of leaving a command zsh cannot execute.
+      local bare="${newline//[[:space:]]/}"
+      if [[ "$bare" == "$target" || "$bare" == "\"$target\"" || "$bare" == "'$target'" ]]; then
+        newline="$canonical"
       fi
-      changed=1
+      [[ "$newline" != "$line" ]] && changed=1
     fi
-    [[ "$line" == '# ymlx' ]] && { line='# err'; changed=1; }
-    print -r -- "$line" >> "$tmp"
+    [[ "$newline" == '# ymlx' ]] && { newline='# err'; changed=1; }
+    print -r -- "$newline" >> "$tmp"
   done < "$zshrc"
   if (( changed )); then
     mv "$tmp" "$zshrc"

@@ -395,6 +395,36 @@ _out=$({ no_servers; HF_ENDPOINT="http://127.0.0.1:9" engine_rows dump run --kee
 contains "err run $FAKE_MODEL" "$_out" "--keep is a flag, not a model id"
 not_contains "--keep" "$_out" "the flag is consumed, not echoed as a model"
 
+# ── ~/.zshrc migration ───────────────────────────────────────────────
+# A launcher line that is only a path used to satisfy the "already points
+# here" fast path, so zsh tried to execute a non-executable file and `err`
+# vanished with "permission denied". The migration must repair it.
+print "zshrc migration"
+_MIG="$_TMP/zshrc-mig"
+mkdir -p "$_MIG"
+_migrate() {  # zshrc
+  zsh -f -c 'source "$1/lib/err-helpers.zsh"; _ERR_SRC_DIR="$1"; _err_migrate_zshrc "$2"' \
+    _ "$REPO" "$1" 2>&1
+}
+print -r -- '# err' > "$_MIG/bare"
+print -r -- "$REPO/err-launcher.zsh" >> "$_MIG/bare"
+_migrate "$_MIG/bare" >/dev/null
+contains "test -f \"$REPO/err-launcher.zsh\" && source \"$REPO/err-launcher.zsh\"" \
+  "$(<"$_MIG/bare")" "a bare launcher path gets its source command back"
+print -r -- 'source "/old/place/err-launcher.zsh"' > "$_MIG/quoted"
+_migrate "$_MIG/quoted" >/dev/null
+contains "source \"$REPO/err-launcher.zsh\"" "$(<"$_MIG/quoted")" \
+  "a quoted launcher path is repointed"
+not_contains "/old/place" "$(<"$_MIG/quoted")" "the old launcher path is gone"
+print -r -- 'source /old/place/err-launcher.zsh' > "$_MIG/unquoted"
+_migrate "$_MIG/unquoted" >/dev/null
+contains "source $REPO/err-launcher.zsh" "$(<"$_MIG/unquoted")" \
+  "an unquoted source keeps its command"
+print -r -- "test -f \"$REPO/err-launcher.zsh\" && source \"$REPO/err-launcher.zsh\"" > "$_MIG/canon"
+_migrate "$_MIG/canon" >/dev/null
+[[ ! -e "$_MIG/canon.err.tmp" ]] && ok "the canonical line leaves no temp file" \
+  || fail "the canonical line leaves no temp file"
+
 # ── err update ────────────────────────────────────────────────────────
 # `update` edits err's own source, so every test runs against a throwaway copy
 # of the install tree with git/curl/sh stubbed. Nothing here may touch the real
