@@ -62,6 +62,42 @@ done
 _CALLS=(); err resume 2 >/dev/null 2>&1
 _check "py:resume 2" "${_CALLS[1]:-}" "err resume 2"
 
+print "a verb word inside a sentence is a question"
+_CALLS=(); err new command did not work >/dev/null 2>&1
+_check "py:--ask new command did not work" "${(j: :)_CALLS}" "err new <sentence>"
+_CALLS=(); err list is not working >/dev/null 2>&1
+_check "py:--ask list is not working" "${(j: :)_CALLS}" "err list <sentence>"
+_CALLS=(); err info about nginx >/dev/null 2>&1
+_check "py:--ask info about nginx" "${(j: :)_CALLS}" "err info <sentence>"
+_CALLS=(); err help me fix this >/dev/null 2>&1
+_check "py:--ask help me fix this" "${(j: :)_CALLS}" "err help <sentence>"
+_CALLS=(); err version please >/dev/null 2>&1
+_check "py:--ask version please" "${(j: :)_CALLS}" "err version <sentence>"
+_CALLS=(); err stop happening >/dev/null 2>&1
+_check "py:--ask stop happening" "${(j: :)_CALLS}" "err stop <sentence>"
+_CALLS=(); err resume why is this slow >/dev/null 2>&1
+_check "py:--ask resume why is this slow" "${(j: :)_CALLS}" "err resume <sentence>"
+_CALLS=(); err resume 2 why is this slow >/dev/null 2>&1
+_check "py:--ask resume 2 why is this slow" "${(j: :)_CALLS}" "err resume 2 <sentence>"
+
+print "documented forms still reach the engine"
+_CALLS=(); err list --json >/dev/null 2>&1
+_check "engine:list --json" "${(j: :)_CALLS}" "err list --json"
+_CALLS=(); err info --json >/dev/null 2>&1
+_check "engine:info --json" "${(j: :)_CALLS}" "err info --json"
+_CALLS=(); err update --deps >/dev/null 2>&1
+_check "engine:update --deps" "${(j: :)_CALLS}" "err update --deps"
+_CALLS=(); err reset -y >/dev/null 2>&1
+_check "engine:reset -y" "${(j: :)_CALLS}" "err reset -y"
+_CALLS=(); err cleanup logs >/dev/null 2>&1
+_check "engine:cleanup logs" "${(j: :)_CALLS}" "err cleanup logs"
+_CALLS=(); err stop --all >/dev/null 2>&1
+_check "engine:stop --all py:--reset-session" "${(j: :)_CALLS}" "err stop --all"
+_CALLS=(); err stop apple-fm >/dev/null 2>&1
+_check "engine:stop apple-fm py:--reset-session" "${(j: :)_CALLS}" "err stop apple-fm"
+_CALLS=(); err stop org/model >/dev/null 2>&1
+_check "engine:stop org/model py:--reset-session" "${(j: :)_CALLS}" "err stop org/model"
+
 print "local verbs"
 _CALLS=(); err version >/dev/null 2>&1
 _check "version" "${_CALLS[1]:-}" "err version"

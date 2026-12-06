@@ -5,6 +5,30 @@ All notable changes to err are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.603.0-rc3] - 2026-12-06
+
+### Changed
+
+- **A verb is only a verb when the rest of the line is what it takes.**
+  `err new command didn't work` used to run `err new` and silently throw the
+  question away. It now asks the model about `new command didn't work`, with
+  the word `new` kept in the prompt. The same gate applies to every command:
+  `new` only alone, `resume` only with a numeric index, `list`/`info`/`update`/
+  `reset`/`cleanup` only in their documented flag/kind form, `config`/
+  `doctor`/`uninstall` only alone, `stop` only alone, `--all`, `apple-fm` or a
+  `org/model` id, and `help`/`version` only alone. `run`, `swap`, `download`
+  and `remove` still take a free-form model id, so a question starting with
+  one needs quoting.
+- **`err list` lists installed MLX models only; `apple-fm` is a `err run`
+  choice.** The on-device Apple model used to be appended to `err list`, which
+  is the machine-readable installed set read by the pi extension and scripts:
+  it is a backend with no hub folder, not downloaded weights, and it cannot be
+  removed. It stays a row in `err run` / `err swap` and is still reported by
+  `err info`, so a Mac with no downloaded model still has something to run:
+  `err run` offers `apple-fm` first. With nothing installed, `err list` now
+  prints no ids (empty stdout for scripts, `[]` for `--json`) and says on
+  stderr where a first model comes from, instead of looking broken.
+
 ### Fixed
 
 - **A bare launcher path in `~/.zshrc` is repaired, not left as a command.**

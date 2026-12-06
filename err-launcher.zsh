@@ -195,6 +195,57 @@ _err_engine() {
   zsh "$_ERR_DIR/err-models.zsh" "$@"
 }
 
+# Does this invocation belong to the engine? A verb is a verb only when the
+# line is the command the help lists: the verb alone, its documented flags, or
+# — for the model verbs — whatever follows as its operand. Anything else falls
+# through to the question path, so `err list didn't work` asks about that
+# sentence instead of listing installed models. The free-form model verbs
+# (`run`, `swap`, …) cannot be told apart from prose, so they always win.
+_err_engine_accepts() {
+  local verb="$1" a
+  shift
+  case "$verb" in
+    run|serve|swap|switch|download|remove|rm|ensure) return 0 ;;
+    stop)
+      # err stop            -> every err server
+      # err stop <model>    -> that model; `apple-fm` and hub ids (org/model)
+      # err stop --all      -> same as bare `err stop`
+      for a in "$@"; do
+        case "$a" in
+          --all|apple-fm|*/*) ;;
+          *) return 1 ;;
+        esac
+      done
+      return 0
+      ;;
+    cleanup)
+      (( $# <= 1 )) || return 1
+      for a in "$@"; do
+        case "$a" in kv-cache|logs|sessions|all) ;; *) return 1 ;; esac
+      done
+      return 0
+      ;;
+    list|ls)
+      for a in "$@"; do
+        case "$a" in --json|--all) ;; *) return 1 ;; esac
+      done
+      return 0
+      ;;
+    info|update|reset)
+      (( $# <= 1 )) || return 1
+      for a in "$@"; do
+        case "$verb:$a" in
+          info:--json|update:--deps|reset:-y|reset:--yes) ;;
+          *) return 1 ;;
+        esac
+      done
+      return 0
+      ;;
+    config|doctor|uninstall) [[ $# -eq 0 ]] && return 0; return 1 ;;
+  esac
+  return 1
+}
+
 # ── err.py bridge ─────────────────────────────────────────────────────
 
 _err_py() {
@@ -385,10 +436,13 @@ err() {
     return $?
   fi
 
-  # ---- model manager verbs (win over free text) ----
+  # ---- model manager verbs ----
+  # The first word is only the verb when the rest of the line is something
+  # that verb actually takes; otherwise the whole line is a question. See
+  # _err_engine_accepts.
   local v
   for v in "${_err_engine_verbs[@]}"; do
-    if [[ "$verb" == "$v" ]]; then
+    if [[ "$verb" == "$v" ]] && _err_engine_accepts "$@"; then
       _err_engine "$@"
       local rc=$?
       # `err stop` ends the conversation too: the model is gone, so the next
@@ -401,17 +455,30 @@ err() {
     fi
   done
   case "$verb" in
-    version|-v|-V|--version) _err_version; return 0 ;;
-    help|-h|--help)       _err_help_interactive; return $? ;;
+    version|-v|-V|--version) (( $# == 1 )) && { _err_version; return 0 } ;;
+    help|-h|--help)       (( $# == 1 )) && { _err_help_interactive; return $? } ;;
   esac
 
   # ---- session verbs ----
+  # `new` is a verb only on its own, `resume` only with its optional index.
+  # `err new command didn't work` is a question about that sentence; it does
+  # not start a session and the word "new" stays in the prompt.
   case "$verb" in
-    new|resume)
-      _err_py "$@"
-      local rc=$?
-      _err_update_rprompt
-      return $rc
+    new)
+      if (( $# == 1 )); then
+        _err_py new
+        local rc=$?
+        _err_update_rprompt
+        return $rc
+      fi
+      ;;
+    resume)
+      if (( $# == 1 )) || { (( $# == 2 )) && [[ "$2" == <-> ]]; }; then
+        _err_py "$@"
+        local rc=$?
+        _err_update_rprompt
+        return $rc
+      fi
       ;;
   esac
 

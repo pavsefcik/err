@@ -11,7 +11,7 @@
    from marv-mlx, serving local MLX models behind an OpenAI-compatible endpoint
    on `:11500`.
 
-Version lives in `VERSION` (`0.603.0-rc2`). `CONTRACT.md` is the authoritative
+Version lives in `VERSION` (`0.603.0-rc3`). `CONTRACT.md` is the authoritative
 description of the seams between the three layers — read it before touching
 dispatch, env vars, or session storage.
 
@@ -68,8 +68,14 @@ so `port = 8080  # x` breaks it). Python and zsh read the same file. Repeatable
    (`_err_help_rows`) — that is what scripts and the tests see. The question,
    `wtf` and `help` lines are shown in the header (`_err_help_header`) but are
    not pickable: the cursor's first row is `err new` and cannot move above it.
-5. **Reserved verbs win over free text.** `err run` is the model verb, never the
-   question "run". Documented in the help text; do not "fix" it.
+5. **A reserved verb wins only when the rest of the line is its argument.**
+   `err new` is the session verb, `err new command didn't work` is the question
+   "new command didn't work" — the verb word stays in the prompt. The gate is
+   `_err_engine_accepts` plus the session-verb cases in `err`, one decision
+   point. `run`/`swap`/`download`/`remove` take a free-form model id, so
+   `err run this thing` is still a `run`; that ambiguity is accepted (a
+   question starting with one needs quoting). Do not "fix" it by swallowing
+   everything after a verb again.
 6. **The launcher must survive being sourced into someone else's shell.** No
    `set -e`, no `exit`, no clobbering a non-empty `RPROMPT`/`PROMPT`, no tty
    writes at source time, and it must work under `setopt nounset`.

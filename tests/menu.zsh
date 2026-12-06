@@ -181,14 +181,20 @@ contains "$FAKE_MODEL" "$_out" "err list opens the look-only cursor on a termina
 not_contains "err info" "$_out" "err list does not open a menu"
 _out=$(engine_rows dump list 2>&1)
 not_contains "arr //" "$_out" "a piped err list stays bare ids"
+# `apple-fm` is a backend, not a hub repo: it belongs to `err run`/`err swap`
+# (and `err info`), never to the machine-readable installed list.
 if fm_available; then
-  # The on-device model is not a hub repo, so the scan cannot find it: `err
-  # list` appends it, last, and only where `fm` exists.
-  _last=$(print -r -- "$_out" | grep -v '^$' | tail -n1)
-  check "apple-fm" "$_last" "err list ends with apple-fm"
+  not_contains "apple-fm" "$_out" "err list never lists apple-fm"
+  contains "err run apple-fm" "$(no_servers; engine_rows dump run 2>&1)" \
+    "apple-fm is still offered by err run"
 fi
 _out=$({ PATH="$_TMP/macos26:$_TMP/bin:$PATH"; engine_rows dump list } 2>&1)
 not_contains "apple-fm" "$_out" "err list hides apple-fm on macOS 26"
+# Nothing installed at all: stdout stays empty (it is data), and the hint says
+# where the first model comes from instead of looking broken.
+_out=$(ERR_HUB_DIR="$_TMP/empty-hub" engine_rows dump list 2>&1)
+not_contains "$FAKE_MODEL" "$_out" "an empty hub lists nothing"
+contains "err download" "$_out" "an empty err list points at err download"
 
 print "remove excludes the Apple model"
 _out=$(engine_rows dump remove 2>&1)

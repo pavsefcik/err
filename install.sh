@@ -1,5 +1,5 @@
 #!/bin/sh
-# err installer — v0.603.0-rc2
+# err installer — v0.603.0-rc3
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/pavsefcik/err/main/install.sh | sh

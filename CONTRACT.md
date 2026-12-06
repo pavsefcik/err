@@ -1,4 +1,4 @@
-# err v0.603.0-rc2 — internal contract
+# err v0.603.0-rc3 — internal contract
 
 Single source of truth for the seams between the three layers. Read before editing
 `err-launcher.zsh`, `err.py`, or `err-models.zsh`.
@@ -22,7 +22,7 @@ Single source of truth for the seams between the three layers. Read before editi
 | `err-models.zsh` | ported marv-mlx engine, run as a subprocess | `zsh err-models.zsh <verb> [args]` |
 | `lib/err-helpers.zsh` | engine helpers (sourced by `err-models.zsh` only) | `_err_*` |
 | `$ERR_STATE_DIR/err.conf` | the one config (seeded from the repo `err.conf`; `err config` opens it) | key = value |
-| `VERSION` | `0.603.0-rc2` | |
+| `VERSION` | `0.603.0-rc3` | |
 
 `ERR_STATE_DIR` defaults to `$HOME/.cache/err`. `~/.cache/marv` is the marv
 harness's and is never written by err; a first-run migration copies err's own
@@ -32,8 +32,11 @@ files (`sessions/`, catalog) out of the old shared
 
 ## Dispatch
 
-`err` is a zsh function; the first word decides the path. **Reserved verbs win
-over free text** — `err run` is the model verb, never the question "run".
+`err` is a zsh function; the first word decides the path. **A reserved verb
+wins only when the rest of the line is something that verb takes** — the verb
+alone, its documented flags, or (for `run`/`swap`/`download`/`remove`) a model
+id. Anything else keeps the whole line as the question, so `err new command
+didn't work` asks about `new command didn't work`; it does not start a session.
 
 | Invocation | Goes to |
 |---|---|
@@ -50,7 +53,12 @@ After a successful `err stop` the launcher also runs `err.py --reset-session`
 `0t 0` with a fresh session id.
 
 `err wtf` only explains when it stands alone: `err wtf did that fail` is a
-question.
+question. The same rule gates every verb: `new` only without an argument,
+`resume` only with a numeric index, `list`/`info`/`update`/`reset`/`cleanup`
+only with their flags/kinds, `config`/`doctor`/`uninstall` only alone, and
+`stop` with `--all`, `apple-fm` or an `org/model` id. `_err_engine_accepts` in
+the launcher is the single decision point; `err run this thing` is still a
+`run`, because a model id cannot be told apart from prose.
 
 **The menu.** The engine owns both the rows (`_err_help_rows`) and the pickers.
 A pick returns `<verb>\t<rest>` on stdout; the launcher re-dispatches that
@@ -186,7 +194,11 @@ polled by clients), so a read-only query can never keep a model alive.
 It is offered by `_err_pick_installed`, `_err_pick_catalog` and
 `_err_pick_default_first`, and handled explicitly by `run`, `swap`, `stop` and
 `info`. `err list` stays HF-only (machine-readable) and `err info --json` keeps
-reporting `:11500` for OpenAI clients.
+reporting `:11500` for OpenAI clients. That split is a contract: `apple-fm` is
+never an entry in `err list` / `err list --json` (the pi extension and other
+clients read it as installed weights), and an empty hub prints no ids on stdout,
+only a hint on stderr. It is still a row in `err run` / `err swap`, which is how
+a Mac with no downloaded model gets its first one running.
 
 The default is `last-model`: the model you last ran or swapped to. With no
 `last-model`, `_err_default_model` derives it from `err.conf`: `backend = fm|pcc`

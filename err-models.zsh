@@ -1463,10 +1463,10 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
   _err_headless_remove() {
     local -a want=( "$@" )
     if (( ! ${#want} )); then
-      local -a ids=( ${(f)"$(_err_headless_list)"} )
+      # `err list` is HF repos only, so apple-fm (a backend, not weights) can
+      # never show up here.
+      local -a ids=( ${(f)"$(_err_headless_list 2>/dev/null)"} )
       ids=( ${ids:#} )
-      # apple-fm ships with macOS: it is on the list, never removable.
-      ids=( ${ids:#$_ERR_FM_ID} )
       if (( ! ${#ids} )); then print "err: nothing installed"; return 0; fi
       local picked
       local id row
@@ -1777,10 +1777,18 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
     # `err info` / `err run` / `err swap`.
     local -a ids=( ${(f)"$(_err_installed_ids $all)"} )
     ids=( ${ids:#} )
-    # The on-device Apple model is not an MLX repo, so it never shows up in the
-    # hub scan above. It is still a model you can run, so it ends the list —
-    # only where `fm` actually exists (no dead row on older macOS).
-    _err_fm_supported && ids+=( "$_ERR_FM_ID" )
+    # Installed HF repos only. `apple-fm` is a backend, not a download: it has
+    # no folder in the hub cache and is offered by `err run`/`err swap` (and
+    # reported by `err info`), never here — this list is machine-readable.
+    if (( ! ${#ids[@]} )) && (( ! json )); then
+      # An empty answer looks broken. Say where a first model comes from, on
+      # stderr, so a piped `err list` stays pure data.
+      if _err_fm_supported; then
+        print -u2 "err: no MLX models installed — 'err run' starts apple-fm, 'err download' adds one"
+      else
+        print -u2 "err: no models installed — try 'err download'"
+      fi
+    fi
     if (( json )); then
       print -n '['
       local first=1 id

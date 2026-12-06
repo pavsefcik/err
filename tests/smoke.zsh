@@ -118,6 +118,17 @@ last_has() { # $1 needle
 }
 last_dump() { head -c 500 "$_TMP/port.last" 2>/dev/null }
 
+# A verb word inside a sentence stays in the prompt: `err new` is a command,
+# `err new command did not work` is a question about that sentence.
+_out=$(int_sh 'err new')
+contains "new session" "$_out" "err new alone starts a session"
+_out=$(int_sh 'err new command did not work')
+not_contains "new session" "$_out" "err new <sentence> does not start a session"
+contains "A glob matches filenames." "$_out" "err new <sentence> is answered"
+last_has "new command did not work" \
+  && ok "the whole sentence, verb word included, reaches the model" \
+  || fail "the whole sentence, verb word included, reaches the model" "last request: $(last_dump)"
+
 # ── 3. the model gets what a command printed ──
 print "captured output"
 

@@ -56,7 +56,7 @@ err                            the menu (bare)
 err -h                         the menu as well
 err help                       the menu, typed
 
-err // 0.603.0-rc2 // local MLX LLM runner
+err // 0.603.0-rc3 // local MLX LLM runner
 
 Available commands:
        err 'question'         ask a question
@@ -88,8 +88,13 @@ question, `wtf` and `help` lines are shown, but they are typed directly — the
 cursor starts at `err new` and never moves onto them (`err help` would just
 re-open this menu).
 
-`err` with a leading word that is one of the verbs always runs the verb, so a
-question that starts with one needs quoting: `err 'why did that fail?'`.
+A leading verb word is only a command when the rest of the line is what that
+command takes — the verb alone, its documented flags, or a model id. Otherwise
+the whole line is the question: `err new command didn't work` asks about
+`new command didn't work`, it does not start a session. The same goes for
+`err list isn't working`, `err help me fix this`, and so on. `run`, `swap`,
+`download` and `remove` take a free-form model id, so a question that starts
+with one of those still needs quoting: `err 'why did that fail?'`.
 
 
 ## Explain & ask
@@ -158,15 +163,18 @@ so quote them as part of the question.
 
 err owns the full local-model lifecycle:
 
-- `err list` — installed models. On a terminal it opens a look-only list: one
-  `arr //` cursor you can move, selecting does nothing. Piped output stays bare
-  ids for scripts. `apple-fm` (the on-device Apple model) is the last entry; it
-  is not a download, so it never appears as one.
+- `err list` — installed MLX models only (the HuggingFace hubs on disk). On a
+  terminal it opens a look-only list: one `arr //` cursor you can move,
+  selecting does nothing. Piped output stays bare ids for scripts, and `--json`
+  is the same ids as an array. `apple-fm` (the on-device Apple model) is a
+  backend, not a download, so it is offered by `err run` / `err swap` and
+  reported by `err info`, never listed here. With nothing installed, the list
+  is empty and says so on stderr.
 - `err download` / `err remove` — fetch from the HuggingFace Hub (curated list or
   a typed repo id), or delete from disk. Models already on disk are not offered
-  for download. `apple-fm` cannot be removed. The curated list is bundled with
-  the release (`err-curator.md`) and changes only when err itself does; a
-  `ERR_CATALOG_URL` opts into refreshing it from the network.
+  for download. `apple-fm` has no weights to remove. The curated list is
+  bundled with the release (`err-curator.md`) and changes only when err itself
+  does; a `ERR_CATALOG_URL` opts into refreshing it from the network.
 - `err run <model>` / `err swap <model>` — start a model, or replace whatever
   is serving. The two backends are choices in the same menu: MLX models run on
   `:11500`, the on-device `apple-fm` on `:8080`, and `err swap` crosses either
