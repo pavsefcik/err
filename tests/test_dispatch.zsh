@@ -113,6 +113,21 @@ _CALLS=()
 err how do I see open ports >/dev/null 2>&1
 _check "py:--ask how do I see open ports" "${_CALLS[1]:-}" "err <question>"
 
+print "erq -> the general channel"
+_CALLS=()
+erq what is a monad >/dev/null 2>&1
+_check "py:--general what is a monad" "${_CALLS[1]:-}" "erq <question>"
+_CALLS=()
+_err_fresh=1
+erq and why does that matter >/dev/null 2>&1
+_check "py:--general and why does that matter" "${_CALLS[1]:-}" "erq is the same engine, other prompt"
+_check "1" "$_err_fresh" "erq leaves the wtf context alone"
+_check "lsof -ti:3000" "$_err_last_cmd" "erq does not consume the last command"
+_err_fresh=0
+_err_out=$(erq 2>&1 >/dev/null); _err_rc=$?
+_check "2" "$_err_rc" "erq with no question is a usage error"
+_check "yes" "$([[ "$_err_out" == *"usage: erq"* ]] && echo yes || echo no)" "erq names its usage"
+
 print "bare err -> menu"
 _CALLS=()
 err >/dev/null 2>&1
@@ -169,7 +184,8 @@ eval 'err what ports are in use?' >/dev/null 2>&1
 _check "py:--ask what ports are in use?" "${_CALLS[1]:-}" "err ... ports?"
 
 print "preexec guard (_err_is_ours)"
-for c in err "err run" "noglob err" "noglob err how do I" "err wtf"; do
+for c in err "err run" "noglob err" "noglob err how do I" "err wtf" \
+         erq "erq what is" "noglob erq" "noglob erq what is"; do
   _check yes "$(_err_is_ours "$c" && echo yes || echo no)" "ours: $c"
 done
 for c in "ls -la" "git status" "echo err" "echo " "noglob ls"; do

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""err 0.602 — explain, ask and session engine for the err launcher.
+"""err — explain, ask and session engine for the err launcher.
 
-Stdlib-only, single file, python3.9 compatible.
+Stdlib-only, single file, python3.9 compatible. The version lives in VERSION,
+not here: one copy, read by the engine and `err version`.
 """
 
 import json
@@ -57,7 +58,6 @@ CFG = load_config()
 
 PORT = CFG.get("port", "8080")
 MLX_HOST = f"http://127.0.0.1:{PORT}"
-IDLE_TIMEOUT_MIN = float(CFG.get("idle_timeout_minutes", "10"))
 # Everything err writes lives under one root and one uid: a fixed
 # /tmp/err_shellconfig is world-readable and lets another user pre-create it.
 _STATE = None
@@ -79,12 +79,82 @@ def _env_float(name: str, default: float) -> float:
         return float(default)
 
 
+def _cfg_str(key: str, default: str = "") -> str:
+    """The config value of `key`, or `default` when the key is absent/empty."""
+    value = CFG.get(key)
+    return default if value is None else str(value).strip()
+
+
+def _cfg_bool(key: str, default: bool = False) -> bool:
+    raw = _cfg_str(key).lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on", "enabled")
+
+
 def _cfg_float(key: str, default: float) -> float:
     """A float from the one config file, or `default` when absent/garbage."""
+    raw = _cfg_str(key)
     try:
-        return float(str(CFG.get(key, "")).strip() or default)
+        return float(raw) if raw else float(default)
     except (TypeError, ValueError):
         return float(default)
+
+
+def _cfg_int(key: str, default: int) -> int:
+    """An int from the one config file, or `default` when absent/garbage."""
+    raw = _cfg_str(key)
+    try:
+        return int(float(raw)) if raw else int(default)
+    except (TypeError, ValueError):
+        return int(default)
+
+
+# Spellings of "never stop": 0 because that is the historical value, the words
+# because a config file should be readable.
+_NEVER = ("0", "0.0", "off", "never", "keep", "continuous")
+
+
+def idle_budget_minutes():
+    """How long a server err started may idle, in minutes. 0 = never stop.
+
+    err.conf is the ONLY source: `continuous_run = on` means never, otherwise
+    `idle_timeout_minutes`. `err run --idle N` / `--keep` are per-launch
+    overrides and arrive as arguments, so this file carries no second copy of
+    the number — the shipped err.conf states it once.
+
+    Returns None (after one line on stderr) when err.conf cannot be read as a
+    budget: reaping a model on a guess is worse than sparing it.
+    """
+    if _cfg_bool("continuous_run"):
+        return 0.0
+    raw = _cfg_str("idle_timeout_minutes").lower()
+    if raw in _NEVER:
+        return 0.0
+    if not raw:
+        print("err: %s has no idle_timeout_minutes — add it (minutes, or 0/off\n"
+              "     to run continuously, or set continuous_run = on)"
+              % conf_path(), file=sys.stderr)
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        print("err: idle_timeout_minutes = '%s' in %s is not a number\n"
+              "     (use minutes, or 0/off for continuous run)"
+              % (raw, conf_path()), file=sys.stderr)
+        return None
+
+
+# The MLX endpoint is a contract: `backend = mlx` in err.py, the pi extension and
+# every other client read the same port. err.conf states it (`mlx_port`); the
+# default lives here and in `_ERR_MLX_PORT` in the engine, one per language,
+# because the two are separate processes and neither can read the other's.
+MLX_PORT = _cfg_int("mlx_port", 11500)
+
+
+def mlx_origin() -> str:
+    """`http://127.0.0.1:<mlx_port>` — the endpoint err starts and talks to."""
+    return "http://127.0.0.1:%d" % MLX_PORT
 
 
 # How often the idle watchdog wakes up, and how much CPU a server must have
@@ -97,16 +167,20 @@ WATCHDOG_CPU_DELTA = 0.25
 # longer. A pooled keep-alive socket an app has held open for an hour is not
 # use, and without this bound one such client pins a model forever — the
 # server's own CPU (generation) and err's heartbeat are the real signals.
-# 0 = connections never count on their own.
-SOCKET_GRACE = max(0.0, _env_float(
-    "ERR_SOCKET_GRACE", _cfg_float("idle_socket_grace_seconds", 60.0)))
+# 0 = connections never count on their own. Read at arm time, like the budget:
+# a reaper keeps what err.conf said when it started.
+def socket_grace_seconds() -> float:
+    return max(0.0, _env_float(
+        "ERR_SOCKET_GRACE", _cfg_float("idle_socket_grace_seconds", 60.0)))
+
 
 # Under macOS memory pressure an idle server is dropped this much sooner: the
 # weights are the first thing worth giving back, and a cold start beats a swap
 # storm. 0 disables the override.
-PRESSURE_TIMEOUT_MIN = max(0.0, _env_float(
-    "ERR_IDLE_PRESSURE_MIN",
-    _cfg_float("idle_timeout_pressure_minutes", 1.0)))
+def pressure_timeout_minutes() -> float:
+    return max(0.0, _env_float(
+        "ERR_IDLE_PRESSURE_MIN",
+        _cfg_float("idle_timeout_pressure_minutes", 1.0)))
 
 
 def heartbeat_file(port=None) -> str:
@@ -352,8 +426,10 @@ def touch_heartbeat_if_armed(port) -> None:
         touch_heartbeat(port)
 
 
-def url_port(url: str, default: int = 11500):
-    """Port of an OpenAI base URL, as an int, or `default`."""
+def url_port(url: str, default=None):
+    """Port of an OpenAI base URL, as an int, or `default` (the MLX port)."""
+    if default is None:
+        default = MLX_PORT
     try:
         port = urllib.parse.urlsplit(url).port
     except ValueError:
@@ -505,16 +581,23 @@ def watchdog_loop(pid: int, port=None, idle_minutes=None) -> None:
       Not "any open socket": a pooled keep-alive connection would otherwise
       pin a model forever.
 
-    `idle_minutes` is the launch override (`err run --idle 45m`); None means
-    `idle_timeout_minutes` from err.conf. Under memory pressure the limit drops
-    to `idle_timeout_pressure_minutes`.
+    `idle_minutes` is the launch override (`err run --idle 45m` / `--keep`).
+    With no override the budget comes from `idle_budget_minutes()`, i.e. from
+    err.conf alone (`continuous_run`, else `idle_timeout_minutes`). Under
+    memory pressure the limit drops to `idle_timeout_pressure_minutes`.
     """
     hb = heartbeat_file(port)
     if idle_minutes is None:
-        idle_minutes = IDLE_TIMEOUT_MIN
+        idle_minutes = idle_budget_minutes()
+        if idle_minutes is None:
+            return              # unreadable config: never reap on a guess
     if float(idle_minutes) <= 0:
         return                  # 0 = never stop (also what `--keep` means)
     timeout = max(0.02, float(idle_minutes) * 60.0)
+    # Captured at arm time, like the budget: a reaper keeps what err.conf said
+    # when it started, so an edit cannot change the rule mid-flight.
+    grace = socket_grace_seconds()
+    pressure_limit = pressure_timeout_minutes()
     cpu_delta = _cpu_delta_threshold()
     cpu_prev = _cpu_seconds(pid)
     ident = _proc_start(pid)
@@ -546,14 +629,14 @@ def watchdog_loop(pid: int, port=None, idle_minutes=None) -> None:
             cpu_prev = cpu
             busy = _port_busy(port)
             if busy and not busy_prev:
-                grace_until = now + SOCKET_GRACE     # a client just showed up
+                grace_until = now + grace         # a client just showed up
             busy_prev = busy
             if busy and now <= grace_until:
                 last = now
         limit = timeout
         pressure = memory_pressure()
-        if pressure and PRESSURE_TIMEOUT_MIN > 0:
-            limit = min(limit, PRESSURE_TIMEOUT_MIN * 60.0)
+        if pressure and pressure_limit > 0:
+            limit = min(limit, pressure_limit * 60.0)
         if now - last >= limit:
             _reap(pid, port, hb, now - last, pressure)
             return
@@ -677,22 +760,8 @@ def backend_name() -> str:
 
 
 def mlx_base_url() -> str:
-    url = os.environ.get("ERR_BASE_URL") or CFG.get("mlx_base_url", "http://127.0.0.1:11500")
+    url = os.environ.get("ERR_BASE_URL") or _cfg_str("mlx_base_url", mlx_origin())
     return url.strip().rstrip("/")
-
-
-def _cfg_int(key: str, default: int) -> int:
-    try:
-        return int(str(CFG.get(key, default)).strip())
-    except (TypeError, ValueError):
-        return default
-
-
-def _cfg_float(key: str, default: float) -> float:
-    try:
-        return float(str(CFG.get(key, default)).strip())
-    except (TypeError, ValueError):
-        return default
 
 
 def mlx_model_id() -> str:
@@ -1526,6 +1595,9 @@ def stream_chat(messages: list, base_url: str, model_id: str) -> tuple:
 # The explain prompt must not ask for a code block — err feeds the first fenced
 # line to the suggestion channel, and `err wtf` must not put a command in your
 # history behind your back. The question prompt *is* that contract, on purpose.
+# The general prompt (`erq`) asks for plain prose in the positive — small models
+# follow "explain in prose" better than a list of prohibitions — and that path
+# never writes the suggestion channel at all.
 def effective_prompt(kind: str) -> tuple:
     """(origin, text) of the system prompt for `kind`.
 
@@ -1537,6 +1609,8 @@ def effective_prompt(kind: str) -> tuple:
         key = "explain_system_prompt"
     elif kind == "question":
         key = "question_system_prompt"
+    elif kind == "general":
+        key = "general_system_prompt"
     else:
         raise ValueError("unknown prompt kind: %s" % kind)
     text = CFG.get(key, "").strip()
@@ -1752,8 +1826,16 @@ def build_ask_user(question: str, cmd: str = "", exit_code: int = -1,
     return "\n".join(lines)
 
 
-def run_ask(question: str) -> None:
-    effective_prompt("question")  # fail before any model is started
+def run_ask(question: str, general: bool = False) -> None:
+    """Answer a freeform question. `general` is `erq`'s mode.
+
+    Same session, same backend, different system prompt — and one hard rule:
+    the general path NEVER writes the suggestion channel. A general answer must
+    not arm a command in the shell, so `erq` clears the file and leaves it
+    empty even if the model prints a fenced block anyway.
+    """
+    kind = "general" if general else "question"
+    effective_prompt(kind)  # fail before any model is started
     base_url, model_id = prepare_backend()
 
     # Only a command that literally just ran is context; after an err call the
@@ -1768,15 +1850,16 @@ def run_ask(question: str) -> None:
                                   output_content)
 
     sid = current_session_id()
-    system_prompt = effective_prompt("question")[1]
+    system_prompt = effective_prompt(kind)[1]
     messages = conversation_messages(system_prompt, sid, user_content)
 
     clear_suggest_file()
     answer, tokens = stream_chat(messages, base_url, model_id)
     if answer is None:
         sys.exit(1)
-    write_suggest_file(answer)
-    suggested = last_fenced_line(answer) or ""
+    if not general:
+        write_suggest_file(answer)
+    suggested = "" if general else (last_fenced_line(answer) or "")
     record_turn(sid, user_content, answer, suggested, 0, tokens, title=question)
 
 
@@ -2145,7 +2228,27 @@ def main() -> None:
         if args[0] == "--watchdog-run":
             watchdog_loop(pid, port, idle)
         else:
+            # Validate before spawning: a detached loop writes its stderr to
+            # /dev/null, so a misconfigured budget would vanish there.
+            if idle is None and idle_budget_minutes() is None:
+                sys.exit(2)
             spawn_idle_watchdog(pid, port, idle)
+        return
+
+    # Internal: the resolved idle budget, for `err doctor` (and anything else
+    # that must not keep its own copy of the number). One line: `never` when
+    # servers run continuously, else minutes.
+    if args and args[0] == "--idle-budget":
+        minutes = idle_budget_minutes()
+        if minutes is None:
+            sys.exit(2)
+        print("never" if minutes <= 0 else ("%g" % minutes))
+        return
+
+    # Internal: the resolved MLX endpoint (`mlx_base_url`, else derived from
+    # `mlx_port`), so `err doctor` cannot disagree with what err.py will call.
+    if args and args[0] == "--mlx-base-url":
+        print(mlx_base_url())
         return
 
     if args and args[0] == "--prompt":
@@ -2153,8 +2256,8 @@ def main() -> None:
         # `err doctor` can show what is actually answering instead of guessing
         # from err.conf (which may override nothing at all).
         kind = args[1] if len(args) > 1 else "explain"
-        if kind not in ("explain", "question"):
-            print("usage: err.py --prompt explain|question", file=sys.stderr)
+        if kind not in ("explain", "question", "general"):
+            print("usage: err.py --prompt explain|question|general", file=sys.stderr)
             sys.exit(2)
         origin, text = effective_prompt(kind)
         print("%s\t%s" % (origin, text))
@@ -2192,14 +2295,16 @@ def main() -> None:
 
     if verb == "--ask":
         question = " ".join(args[1:])
+    elif verb == "--general":
+        question = " ".join(args[1:])
     else:
         question = " ".join(args)
 
     if not question:
-        print("usage: err <question>", file=sys.stderr)
+        print("usage: err <question> | erq <question>", file=sys.stderr)
         sys.exit(2)
 
-    run_ask(question)
+    run_ask(question, general=(verb == "--general"))
 
 
 if __name__ == "__main__":

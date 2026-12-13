@@ -305,6 +305,16 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
     print -r -- "$n"
   }
 
+  # The idle budget is err.conf's alone: `err.py --idle-budget` resolves
+  # `continuous_run` and `idle_timeout_minutes` in one place, so this file never
+  # keeps its own copy of the number (a stale fallback here is how the engine
+  # and err.py came to disagree about 30 vs 10). Prints `<minutes>` or `never`.
+  _err_idle_budget() {
+    local out
+    out=$(python3 "$_ERR_SRC_DIR/err.py" --idle-budget 2>/dev/null) || return 1
+    print -r -- "${out:-never}"
+  }
+
   # Every server err starts is detached (`&!` / nohup) and would otherwise
   # outlive the command that started it and hold its weights in RAM forever.
   # Arm err.py's idle watchdog for it: inactivity is measured from the port's
@@ -318,14 +328,16 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
   _err_arm_watchdog() {
     local port="$1" launched="$2" idle="${3:-}" pid
     [[ -n "$port" ]] || return 0
-    # "" = the err.conf default. `idle_timeout_minutes = 0` means never: arm
-    # nothing, which is also what `--keep` asks for.
+    # "" = let err.conf decide (the only source). `--keep` / `--idle 0` means
+    # arm nothing and create no heartbeat: err then never adopts, so nothing
+    # ever reaps that server — not even a later `ensure` or `err doctor`.
     if [[ -z "$idle" ]]; then
-      idle=$(_err_conf_get idle_timeout_minutes)
-      idle=${idle:-10}
+      idle=$(_err_idle_budget 2>/dev/null)
+      [[ -z "$idle" || "$idle" == never ]] && return 0
     fi
     case "$idle" in keep|0|0.0) return 0 ;; esac
-    [[ "$idle" == <-> ]] || idle=""      # garbage: let err.py's default apply
+    # Garbage from a caller: fall back to "err.conf decides" (no --idle).
+    [[ "$idle" == <->(|.<->) ]] || idle=""
     : > "$state_dir/mlx_heartbeat-$port" 2>/dev/null
     pid=$(lsof -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null | head -n1)
     [[ -n "$pid" ]] || pid="$launched"
@@ -345,13 +357,32 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
     pgrep -f "watchdog-run ${1}([[:space:]]|\$)" >/dev/null 2>&1
   }
 
+  # What a *running* reaper was armed with. It captured the budget at launch,
+  # so an err.conf edit since then does not apply to it — doctor must report
+  # the rule in force, not the one the next launch would use. Prints
+  # "idle 30m" / "never — continuous run", or nothing when the watchdog was
+  # started without --idle (then err.py resolves err.conf at startup).
+  _err_watchdog_idle() {   # listener pid
+    local wpid cmd idle
+    wpid=$(pgrep -f "watchdog-run ${1}([[:space:]]|\$)" 2>/dev/null | head -n1)
+    [[ -n "$wpid" ]] || return 1
+    cmd=$(ps -o command= -p "$wpid" 2>/dev/null)
+    [[ "$cmd" == *"--idle "* ]] || return 1
+    idle="${cmd#*--idle }"; idle="${idle%% *}"
+    [[ "$idle" == <->.0 ]] && idle="${idle%.0}"   # 30.0 -> 30
+    case "$idle" in
+      0|0.0|off|never|keep) print -r -- "never — continuous run" ;;
+      *) print -r -- "idle ${idle}m" ;;
+    esac
+  }
+
   # Adopt an err-owned server that has no watchdog: it was started before err
   # armed one, or its watchdog died with the shell. Ownership is the heartbeat
   # file — `mlx_heartbeat-<port>` is only ever created for a server err started
   # (and the reaper deletes it). A server someone else runs on :11500 has no
   # such file and is left alone.
   _err_adopt_watchdog() {
-    local port="${1:-11500}" pid
+    local port="${1:-$_ERR_MLX_PORT}" pid
     [[ -e "$state_dir/mlx_heartbeat-$port" ]] || return 1
     pid=$(lsof -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null | head -n1)
     [[ -n "$pid" ]] || return 1
@@ -365,7 +396,7 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
   # pid<TAB>port<TAB>model. The model id is parsed from the process's --model arg.
   _err_running() {
     local p lpid cmd m
-    for p in {11500..11509}; do
+    for p in {$_ERR_MLX_PORT..$(( _ERR_MLX_PORT + 9 ))}; do
       lpid=$(lsof -iTCP:"$p" -sTCP:LISTEN -t 2>/dev/null | head -n1)
       [[ -z "$lpid" ]] && continue
       cmd=$(ps -o command= -p "$lpid" 2>/dev/null)
@@ -412,7 +443,7 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
   _err_running_model() {  # echoes pid\tport\tmodel for :11500 (or nothing)
     local pid port model
     while IFS=$'\t' read -r pid port model; do
-      [[ "$port" == "11500" ]] && { printf '%s\t%s\t%s\n' "$pid" "$port" "$model"; return 0; }
+      [[ "$port" == "$_ERR_MLX_PORT" ]] && { printf '%s\t%s\t%s\n' "$pid" "$port" "$model"; return 0; }
     done < <(_err_running)
     return 1
   }
@@ -465,7 +496,7 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
   # $1 model, $2 port, $3 idle override: minutes as a string, "" for the
   # err.conf default, or "keep" to arm no watchdog at all (`err run --keep`).
   _err_headless_launch() {
-    local model="$1" want_port="${2:-11500}" idle="${3:-}"
+    local model="$1" want_port="${2:-$_ERR_MLX_PORT}" idle="${3:-}"
     local unsupported
     if unsupported=$(_err_model_unsupported_reason "$model" "$hub_dir"); then
       _err_status_clear
@@ -504,8 +535,9 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
       spin=1
       _err_spin_tick 1 "loading $model on $url"
     fi
-    local i ready lpid
-    for i in {1..6000}; do   # ~ up to 20 min for large/quantized models
+    local i ready lpid deadline
+    deadline=$(( $(_err_load_timeout) * 5 ))    # 0.2 s ticks
+    for i in {1..$deadline}; do   # err.conf → server_load_timeout_minutes
       (( spin )) && _err_spin_tick "$i" "loading $model on $url"
       if ! kill -0 "$pid" 2>/dev/null; then
         (( spin )) && printf '\r\033[K' >&2
@@ -562,13 +594,27 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
   # download. It appears in the same menus as a sentinel id so `err run`,
   # `err swap` understands it.
   typeset -g _ERR_FM_ID="apple-fm"
+  # Every id that means "the on-device fm backend" — err.py keeps the same
+  # list as FM_MODEL_IDS. A new sentinel is added in those two places only.
+  typeset -ga _ERR_FM_IDS=( "$_ERR_FM_ID" system pcc )
+  _err_is_fm_id() { [[ -n "${1:-}" && -n "${_ERR_FM_IDS[(re)$1]}" ]] }
 
   _err_fm_port() {
-    local f p=""
-    f=$(_err_conf_path)
-    [[ -r "$f" ]] && p=$(grep -E '^[[:space:]]*port[[:space:]]*=' "$f" 2>/dev/null \
-      | head -1 | sed 's/^[^=]*=[[:space:]]*//' | tr -dc '0-9')
-    print -r -- "${p:-8080}"
+    # One parser (`_err_conf_get`) and one default, like `mlx_port`: this used
+    # to grep the file itself, so `err doctor` and err.py could read `port`
+    # differently (the silent-10 bug, one key over).
+    local p; p=$(_err_conf_get port)
+    [[ "$p" == <-> ]] || p=8080
+    print -r -- "$p"
+  }
+
+  # How long a model may take to load before err gives up, in seconds. One key
+  # for both the launch loop and `ensure`'s wait — they were 20 min and 10 min,
+  # so `ensure` could give up on a load the launcher still considered running.
+  _err_load_timeout() {
+    local m; m=$(_err_conf_get server_load_timeout_minutes)
+    [[ "$m" == <-> ]] && (( m > 0 )) || m=20
+    print -r -- $(( m * 60 ))
   }
 
   # The on-device model is only present on macOS 27+ (the `fm` CLI ships
@@ -1207,7 +1253,7 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
         sleep 0.2
       done
     fi
-    _err_headless_launch "$model" 11500 "$idle"
+    _err_headless_launch "$model" "$_ERR_MLX_PORT" "$idle"
     local rc=$?
     if (( rc == 0 )); then
       _err_note_last_model "$model"
@@ -1268,7 +1314,7 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
       return 0
     fi
     _err_apc_sweep "$state_dir/apc"
-    print "err: nothing running on :11500"
+    print "err: nothing running on :$_ERR_MLX_PORT"
     return 0
   }
 
@@ -1330,7 +1376,8 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
     return 0
   }
 
-  # Wait until :11500 answers /v1/models. $1 = max seconds (default 600). A
+  # Wait until the MLX port answers /v1/models. $1 = max seconds (default
+  # server_load_timeout_minutes). A
   # model another shell launched keeps loading; this lets a second call wait for
   # it instead of trying to launch a second copy.
   # 0 = ready, 1 = still loading. mlx-vlm serves /v1/models while its startup
@@ -1363,7 +1410,8 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
   }
 
   _err_wait_health() {
-    local timeout="${1:-600}" model="${2:-the model}" port="${3:-11500}"
+    local timeout="${1:-}" model="${2:-the model}" port="${3:-$_ERR_MLX_PORT}"
+    [[ -n "$timeout" ]] || timeout=$(_err_load_timeout)
     local url="http://127.0.0.1:$port" deadline=$(( timeout * 5 ))
     _err_status_set "loading $model on $url"
     local spin=0 i ready log
@@ -1398,7 +1446,7 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
   # err ensure [model] — hidden verb, called by err.py. Make :11500 serve
   # `model` right now so asking a question never needs a separate `err run`:
   #   nothing there        -> start it
-  #   another model there  -> stop every err server, start this one on :11500
+  #   another model there  -> stop every err server, start this one on :<port>
   #   this model there     -> wait for it to finish loading, change nothing
   # Model comes from last-model (then the backend) when the arg is omitted.
   _err_headless_ensure() {
@@ -1411,8 +1459,8 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
     # fm's sentinels are not HuggingFace repos. Without this, `ensure system`
     # falls through to snapshot_download and 404s on api/models/system — the
     # exact repo-not-found failure the fm/MLX split exists to prevent.
-    if [[ "$model" == "$_ERR_FM_ID" || "$model" == (system|pcc) ]]; then
-      print -u2 "err: $model is the on-device fm backend, not an MLX model on :11500"
+    if _err_is_fm_id "$model"; then
+      print -u2 "err: $model is the on-device fm backend, not an MLX model on :$_ERR_MLX_PORT"
       print -u2 "err: choose an MLX model with: err swap <model>"
       return 1
     fi
@@ -1438,20 +1486,20 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
       # Right model, not answering yet: it is still loading. Never kill and
       # relaunch it — that would restart a several-minute load. _err_wait_health
       # prints the same starting/ready line as a fresh launch.
-      if _err_wait_health 600 "$model" 11500; then
-        _err_adopt_watchdog 11500
+      if _err_wait_health "" "$model" "$_ERR_MLX_PORT"; then
+        _err_adopt_watchdog "$_ERR_MLX_PORT"
         _err_note_last_model "$model"
         return 0
       fi
-      print -u2 "err: $model never answered on :11500 — see $log_dir"
+      print -u2 "err: $model never answered on :$_ERR_MLX_PORT — see $log_dir"
       return 1
     fi
     if [[ -n "$(_err_running)" ]]; then
-      print -u2 "Stopping ${cur:-the running model} so :11500 can serve $model"
+      print -u2 "Stopping ${cur:-the running model} so :$_ERR_MLX_PORT can serve $model"
       _err_stop_all >/dev/null 2>&1
       local i
       for i in {1..40}; do
-        _err_port_free 11500 && break
+        _err_port_free "$_ERR_MLX_PORT" && break
         sleep 0.2
       done
     fi
@@ -1568,7 +1616,7 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
     # lookup rules (required prompts in err.conf), so ask it rather than
     # re-implementing that in zsh.
     local pkind p_out p_text
-    for pkind in explain question; do
+    for pkind in explain question general; do
       if p_out=$(python3 "$_ERR_SRC_DIR/err.py" --prompt "$pkind" 2>/dev/null) \
           && [[ -n "$p_out" ]]; then
         p_text="${p_out#*$'\t'}"
@@ -1621,7 +1669,9 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
     # 6. the backend's server
     case "$(_err_effective_backend)" in
       mlx*)
-        local base; base=$(_err_conf_get mlx_base_url); base=${base:-http://127.0.0.1:11500}
+        local base
+        base=$(python3 "$_ERR_SRC_DIR/err.py" --mlx-base-url 2>/dev/null)
+        base=${base:-http://127.0.0.1:$_ERR_MLX_PORT}
         if curl -fs -o /dev/null --max-time 2 "$base/v1/models" 2>/dev/null; then
           local mid; mid=$(cat "$state_dir/last-model" 2>/dev/null | tr -d '[:space:]')
           row ok mlx-server "$base reachable (${mid:-model unknown})"
@@ -1654,16 +1704,27 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
     # weights until `err stop` or a reboot — exactly the "why is my Mac out of
     # memory an hour after I closed that tab" report. Doctor does not create a
     # model, but it does adopt an err-owned one whose watchdog is missing.
-    local wport=11500 wpid
+    local wport="$_ERR_MLX_PORT" wpid idle_min label armed
     wpid=$(lsof -iTCP:"$wport" -sTCP:LISTEN -t 2>/dev/null | head -n1)
-    local idle_min; idle_min=$(_err_conf_get idle_timeout_minutes); idle_min=${idle_min:-10}
+    # The budget comes from err.py's resolver, not from a second parse here, so
+    # doctor cannot disagree with what the next launch will actually arm.
+    idle_min=$(_err_idle_budget 2>/dev/null)
+    if [[ "$idle_min" == never ]]; then
+      label="never — continuous run"
+    else
+      label="idle ${idle_min:-?}m"
+    fi
     if [[ -z "$wpid" ]]; then
       row ok watchdog "no server on :$wport — nothing to guard"
     elif _err_has_watchdog "$wpid"; then
-      row ok watchdog ":$wport guarded (idle ${idle_min}m)"
+      # An armed reaper keeps the budget it launched with.
+      armed=$(_err_watchdog_idle "$wpid" 2>/dev/null)
+      row ok watchdog ":$wport guarded (${armed:-$label})"
+    elif [[ "$idle_min" == never ]]; then
+      row ok watchdog ":$wport is never reaped ($label)"
     elif [[ -e "$state_dir/mlx_heartbeat-$wport" ]]; then
       _err_arm_watchdog "$wport" "$wpid"
-      row ok watchdog ":$wport re-armed (idle ${idle_min}m)"
+      row ok watchdog ":$wport re-armed ($label)"
     else
       row warn watchdog ":$wport has no watchdog (not started by err)" "err run <model> to own it"
       (( warnings++ ))
@@ -1838,7 +1899,7 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
       accent=$'\e[1;38;5;214m'; reset=$'\e[0m'
     fi
     print "Model:    ${accent}${model}${reset}"
-    print "Base URL: http://localhost:11500/v1"
+    print "Base URL: http://localhost:$_ERR_MLX_PORT/v1"
     print "API key:  none"
   }
 
@@ -2065,7 +2126,7 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
   _err_help_specs() {
     print -r -- "err new|start a fresh session"
     print -r -- "err resume|resume a session"
-    print -r -- "err run <model>|start a model on port 11500"
+    print -r -- "err run <model>|start a model on port $_ERR_MLX_PORT"
     print -r -- "err swap <model>|swap to another model"
     print -r -- "err info|what is running, with details"
     print -r -- "err stop|stop the running model"
@@ -2090,7 +2151,8 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
     print -r -- "err // ${ver:-?} // local MLX LLM runner"
     print -r -- ""
     print -r -- "Available commands:"
-    printf '       %-22s %s\n' "err 'question'" "ask a question"
+    printf '       %-22s %s\n' "err 'question'" "ask a technical question"
+    printf '       %-22s %s\n' "erq 'question'" "ask a general question"
     printf '       %-22s %s\n' "err wtf" "ask to explain or correct your last command"
     printf '       %-22s %s\n' "err help" "show this menu"
   }
@@ -2197,13 +2259,14 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
     read -r pid port model <<< "$(_err_running_model)"
     if [[ -z "$model" ]]; then
       (( json )) && print 'null'
-      print -u2 "err: nothing is running on :11500"
+      print -u2 "err: nothing is running on :$_ERR_MLX_PORT"
       return 1
     fi
     if (( json )); then
-      printf '{"model":"%s","path":"%s","base_url":"http://localhost:11500/v1","backend":"%s"}\n' \
+      printf '{"model":"%s","path":"%s","base_url":"http://localhost:%s/v1","backend":"%s"}\n' \
         "$(_err_json_escape "$model")" \
         "$(_err_json_escape "$hub_dir/models--${model//\//--}")" \
+        "$_ERR_MLX_PORT" \
         "$(_err_json_escape "$(_err_backend_label)")"
       return 0
     fi
@@ -2259,6 +2322,11 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
   # Every setting comes from the one file; loaded here so all the helpers that
   # read it (and `_err_apply_quick`) are defined.
   _err_load_config
+
+  # The MLX endpoint (err.conf → mlx_port) is a contract with every client;
+  # the default is stated once here and once in err.py (separate processes).
+  typeset -g _ERR_MLX_PORT=$(_err_conf_get mlx_port)
+  [[ "$_ERR_MLX_PORT" == <-> ]] || _ERR_MLX_PORT=11500
 
   if (( $# == 0 )); then
     _err_help_rows

@@ -50,11 +50,13 @@ print -r -- '{"model_type":"qwen2"}' \
   > "$ERR_HUB_DIR/models--mock-org--Fake-4bit/snapshots/rev/config.json"
 
 # A conf that talks to the mock and never tries to launch anything real.
-sed -e "s|^backend = .*|backend = mlx|" \
-    -e "s|^mlx_base_url = .*|mlx_base_url = $MOCK_URL|" \
-    -e "s|^mlx_autostart = .*|mlx_autostart = off|" \
-    -e "s|^suggest = .*|suggest = history|" \
+sed -e "s|^backend[[:space:]]*= .*|backend = mlx|" \
+    -e "s|^mlx_autostart[[:space:]]*= .*|mlx_autostart = off|" \
+    -e "s|^suggest[[:space:]]*= .*|suggest = history|" \
     "$REPO/err.conf" > "$ERR_CONF"
+# The shipped conf derives the endpoint from mlx_port, so it carries no
+# mlx_base_url line to rewrite: point err at the mock explicitly.
+print -r -- "mlx_base_url = $MOCK_URL" >> "$ERR_CONF"
 print -r -- "mock/model" > "$ERR_STATE_DIR/last-model"
 
 # Run commands in a real interactive zsh (aliases + hooks active).
@@ -107,6 +109,14 @@ _out=$(int_sh 'err "what is a glob" >/dev/null; builtin fc -ln -100 2>/dev/null 
 contains "SUGGEST_IN_HISTORY=yes" "$_out" "suggestion lands in history for ↑"
 _out=$(int_sh 'err "what is a glob" >/dev/null; print "BUF=[$BUFFER]"')
 contains "BUF=[]" "$_out" "nothing is pre-filled into the prompt buffer"
+
+# erq: same engine and session, its own prompt, and never a suggestion —
+# the mock reply contains a fenced command, so this is a real check.
+_out=$(int_sh 'erq "what is a monad"; builtin fc -ln -100 2>/dev/null | grep -q "^ls \*.txt" && print "SUGGEST_IN_HISTORY=yes" || print "SUGGEST_IN_HISTORY=no"')
+contains "A glob matches filenames." "$_out" "erq <question> asks the backend"
+contains "SUGGEST_IN_HISTORY=no" "$_out" "erq never puts a command in history"
+_out=$(int_sh 'erq')
+contains "usage: erq" "$_out" "erq with no question prints its usage"
 
 last_has() { # $1 needle
   local _i
@@ -178,7 +188,7 @@ _out=$(env -u ERR_CONF ERR_STATE_DIR="$_cfgdir" ERR_HUB_DIR="$_TMP/hub" \
   zsh -c "source '$REPO/err-launcher.zsh'; err config" 2>&1)
 [[ -f "$_cfgdir/err.conf" ]] && ok "err config seeds \$ERR_STATE_DIR/err.conf" \
   || fail "err config seeds \$ERR_STATE_DIR/err.conf" "$_out"
-grep -q '^temperature = ' "$_cfgdir/err.conf" 2>/dev/null \
+grep -qE '^temperature[[:space:]]*=' "$_cfgdir/err.conf" 2>/dev/null \
   && ok "the seeded config carries one shared temperature" \
   || fail "the seeded config carries one shared temperature" "$(head -3 "$_cfgdir/err.conf" 2>/dev/null)"
 _out=$(env -u ERR_CONF ERR_STATE_DIR="$_cfgdir" ERR_HUB_DIR="$_TMP/hub" \
@@ -189,7 +199,7 @@ contains "err.conf" "$_out" "err config names the file it opens"
 _rconf="$_TMP/reset/err.conf"; mkdir -p "$_TMP/reset"
 print "model_id = hand-edited" > "$_rconf"
 _out=$(ERR_CONF="$_rconf" zsh "$REPO/err-models.zsh" reset -y 2>&1)
-grep -q '^explain_system_prompt = You explain' "$_rconf" \
+grep -qE '^explain_system_prompt[[:space:]]*= You explain' "$_rconf" \
   && ok "err reset restores the shipped prompts" \
   || fail "err reset restores the shipped prompts" "$_out"
 grep -q 'hand-edited' "$_rconf.bak" 2>/dev/null \
@@ -204,9 +214,9 @@ not_contains "permanently?" "$_out" "err remove does not ask to confirm a no-op"
 # ── 7. a dead backend fails loudly, not silently ──────────────────────
 print "failure modes"
 _badconf="$_TMP/bad.conf"
-sed -e "s|^backend = .*|backend = mlx|" \
-    -e "s|^mlx_base_url = .*|mlx_base_url = http://127.0.0.1:9|" \
-    -e "s|^mlx_autostart = .*|mlx_autostart = off|" "$ERR_CONF" > "$_badconf"
+sed -e "s|^backend[[:space:]]*= .*|backend = mlx|" \
+    -e "s|^mlx_base_url[[:space:]]*= .*|mlx_base_url = http://127.0.0.1:9|" \
+    -e "s|^mlx_autostart[[:space:]]*= .*|mlx_autostart = off|" "$ERR_CONF" > "$_badconf"
 _out=$(ERR_CONF="$_badconf" int_sh 'err "anything"; print "RC=$?"')
 contains "not reachable" "$_out" "unreachable backend says so"
 contains "RC=1" "$_out" "unreachable backend exits 1"

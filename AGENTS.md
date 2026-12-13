@@ -2,7 +2,8 @@
 
 `err` is two tools wearing one name:
 
-1. **explain / ask** — `err wtf`, `err "<question>"`, plus
+1. **explain / ask** — `err wtf`, `err "<question>"`, `erq "<question>"` (the
+   general channel: another system prompt, never a command suggestion), plus
    conversation sessions (`new` / `resume`). Bare `err`, `err -h` and `err help`
    open the interactive menu. Runs on the on-device Apple Foundation Model
    (`fm`), no API key.
@@ -11,7 +12,7 @@
    from marv-mlx, serving local MLX models behind an OpenAI-compatible endpoint
    on `:11500`.
 
-Version lives in `VERSION` (`0.603.0-rc3`). `CONTRACT.md` is the authoritative
+Version lives in `VERSION` (`0.603.0`). `CONTRACT.md` is the authoritative
 description of the seams between the three layers — read it before touching
 dispatch, env vars, or session storage.
 
@@ -116,15 +117,30 @@ so `port = 8080  # x` breaks it). Python and zsh read the same file. Repeatable
   fix. Activity is heartbeat + CPU burn + a connection's first
   `idle_socket_grace_seconds` — a pooled keep-alive socket must never count,
   or one client pins a model forever.
-- **Two system prompts, and they are opposite on purpose.** The question prompt
-  asks for a fenced example (that block is what feeds `_ERR_SUGGEST_FILE`); the
-  explain prompt forbids one (`err wtf` must never put a command in history).
-  Both live only in `err.conf` (`explain_system_prompt`,
-  `question_system_prompt`; `err config` edits them, `err reset` restores the
+- **An idle budget has exactly one source: err.conf.** `idle_budget_minutes()`
+  in err.py resolves `continuous_run` (never stop) and `idle_timeout_minutes`;
+  `err.py --idle-budget` publishes it for `err doctor` and the engine. The
+  engine must not re-read or default that key — a `${idle:-10}` fallback in
+  `_err_arm_watchdog` made doctor promise 10 minutes while the live conf said
+  30, and every default is a second copy of the value. A missing/garbage key is
+  a loud error, not a guess. `--idle`/`--keep` are the only overrides, and they
+  are captured when the watchdog is armed (editing err.conf does not change a
+  server that is already up).
+- **Three system prompts, and the difference is the safety contract.** The
+  question prompt asks for a fenced example (that block is what feeds
+  `_ERR_SUGGEST_FILE`); the explain prompt forbids one (`err wtf` must never put
+  a command in history); the general prompt (`erq`, `err.py --general`) asks for plain
+  prose (positive wording: small models follow it better than prohibitions) **and
+  that path never writes the suggestion file at all** —
+  so even a model that ignores the prompt cannot arm a command. `erq` is a
+  second entry point into the same ask path (same session/history), not a
+  second engine, and it leaves the last-command record alone. All three live
+  only in `err.conf` (`explain_system_prompt`, `question_system_prompt`,
+  `general_system_prompt`; `err config` edits them, `err reset` restores the
   shipped ones). There is no built-in copy in `err.py`: a missing or empty key
   makes err refuse to answer. `err doctor` reads them via
-  `err.py --prompt explain|question` (`origin<TAB>text`) — if you add a prompt,
-  wire it into that flag, not into a second parser in zsh.
+  `err.py --prompt explain|question|general` (`origin<TAB>text`) — if you add a
+  prompt, wire it into that flag, not into a second parser in zsh.
 - **Never capture by tee/redirection.** A shell hook cannot tee stdout while
   preserving fd 1 as a TTY; that breaks TUIs (pi, claude, vim, etc.). The
   opt-in `capture = pty` mode is bootstrapped by `lib/err-pty-startup.zsh`
@@ -150,11 +166,17 @@ so `port = 8080  # x` breaks it). Python and zsh read the same file. Repeatable
   Sending it to the :11500 server makes mlx-vlm try to download a repo named
   `system`. `mlx_model_id()` resolves the served model from `last-model` /
   `last-model`, so the manager and the explain layer cannot drift again.
-- **Ports are a contract.** `err run`/`err swap` own `:11500` (every client,
-  including err's own `backend = mlx`, reads that). `status --json` and
-  `endpoint` were folded into `err info` / `info --json`. `err swap` crosses
-  backends too: `_err_current_model` treats apple-fm on its port as a swap
-  source, and the target starts before the other backend is stopped.
+- **Ports are a contract, stated once per layer.** `err run`/`err swap` own the
+  MLX port (`err.conf` → `mlx_port`, default 11500; every client, including
+  err's own `backend = mlx`, reads that). The two processes each keep exactly
+  one copy of the default — `MLX_PORT` in err.py, `_ERR_MLX_PORT` in the engine
+  (set right after `_err_load_config`) — and `mlx_base_url` is *derived* from
+  it, never a second statement of the port. Same for fm's `port`
+  (`err.py:PORT`, engine `_err_fm_port` via the one `_err_conf_get` parser) and
+  the fm sentinel ids (`FM_MODEL_IDS` / `_ERR_FM_IDS` + `_err_is_fm_id`).
+  `status --json` and `endpoint` were folded into `err info` / `info --json`.
+  `err swap` crosses backends too: `_err_current_model` treats apple-fm on its
+  port as a swap source, and the target starts before the other is stopped.
 - **The chosen model must reach the explain layer.** `err run` / `err swap`
   record `$ERR_STATE_DIR/last-model` *and* rewrite `backend` in `err.conf`
   (`_err_point_backend_at`). Writing only the file leaves `err` answering from

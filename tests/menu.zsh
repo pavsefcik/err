@@ -53,8 +53,8 @@ mkdir -p "$ERR_HUB_DIR/models--mock-org--Fake-4bit/snapshots/rev"
 print -r -- '{"model_type":"qwen2","architectures":["Qwen2ForCausalLM"]}' \
   > "$ERR_HUB_DIR/models--mock-org--Fake-4bit/snapshots/rev/config.json"
 
-sed -e "s|^backend = .*|backend = mlx|" \
-    -e "s|^suggest = .*|suggest = history|" \
+sed -e "s|^backend[[:space:]]*= .*|backend = mlx|" \
+    -e "s|^suggest[[:space:]]*= .*|suggest = history|" \
     "$REPO/err.conf" > "$ERR_CONF"
 
 # The help menu only opens the picker on a real terminal (a pipe gets the
@@ -361,6 +361,9 @@ contains "err new" "$_out" "a non-tty help prints the rows"
 contains "start a fresh session" "$_out" "the plain rows keep their descriptions"
 contains "Available commands:" "$_out" "the plain help keeps the section heading"
 contains "err 'question'" "$_out" "the question row is shown but not pickable"
+contains "ask a technical question" "$_out" "the question row says what it is for"
+contains "erq 'question'" "$_out" "the general row is shown but not pickable"
+contains "ask a general question" "$_out" "the general row says what it is for"
 contains "err wtf" "$_out" "the wtf row is shown but not pickable"
 contains "err help" "$_out" "the help row is shown but not pickable"
 not_contains "err chat" "$_out" "the chat row is gone"
@@ -379,10 +382,27 @@ else
        "no _err_arm_watchdog call in the launch path"
 fi
 _out=$(zsh "$REPO/err-models.zsh" doctor 2>&1)
+for pkind in prompt-explain prompt-question prompt-general; do
+  if print -r -- "$_out" | grep -qE "^  (ok|warn|fail) +$pkind "; then
+    ok "doctor reports $pkind"
+  else
+    fail "doctor reports $pkind" "$(print -r -- "$_out" | grep -c .) lines"
+  fi
+done
 if print -r -- "$_out" | grep -qE '^  (ok|warn|fail) +watchdog '; then
   ok "doctor reports the idle watchdog"
 else
   fail "doctor reports the idle watchdog" "$(print -r -- "$_out" | grep -c .) lines"
+fi
+# The budget has exactly one source (err.conf, resolved by err.py). A fallback
+# copy in the engine (`${idle:-10}`) once made doctor promise 10 minutes while
+# the live conf said 30.
+if ! sed -n '/_err_arm_watchdog()/,/^  }/p' "$REPO/err-models.zsh" \
+     | grep -q 'idle_timeout_minutes'; then
+  ok "the engine keeps no copy of the idle budget"
+else
+  fail "the engine keeps no copy of the idle budget" \
+       "_err_arm_watchdog still reads idle_timeout_minutes itself"
 fi
 
 # ── run flags ─────────────────────────────────────────────────────────

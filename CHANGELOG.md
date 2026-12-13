@@ -3,11 +3,63 @@
 All notable changes to err are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased]
+## [0.603.0] - 2026-12-13
 
-## [0.603.0-rc3] - 2026-12-06
+### Added
+
+- **`erq '<question>'` — the general channel.** A second entry point into the
+  same ask path (same session, same backend, same history) with its own
+  `general_system_prompt`, for questions that are not about your shell. It
+  never writes `_ERR_SUGGEST_FILE`, so a general answer cannot arm a command,
+  and its prompt asks for plain prose (written in the positive: small models
+  follow "explain in prose" better than prohibitions). `erq` sends no
+  last-command context and leaves the `err wtf` record untouched; the menu
+  shows it in the header beside `err 'question'` (typed, not pickable, so the
+  menu protocol is unchanged). `err doctor` reports `prompt-general`.
+- **`continuous_run` in `err.conf`** (`on`/`off`): never stop a server err
+  started, however long it sits unused — the daemon-like mode for a machine
+  that should always answer. Equivalent to `idle_timeout_minutes = 0`, but it
+  keeps the number intact for when you switch back. `idle_timeout_minutes =
+  off | never` works too, and `err doctor` now says `never — continuous run`
+  instead of a minutes value it invented.
 
 ### Changed
+
+- **`err.conf` is the only source of the idle budget.** `err.py`'s
+  `idle_budget_minutes()` is the single resolver, `err.py --idle-budget`
+  publishes it, and the engine no longer keeps its own copy. The
+  `_err_conf_get` + `${idle:-10}` pair in `_err_arm_watchdog` disagreed with a
+  live conf of 30 minutes, so `err doctor` promised a timeout the reaper would
+  not use. A missing or unparseable `idle_timeout_minutes` is now a loud error
+  (`--idle-budget` exits 2, nothing is armed) instead of a silent 10 minutes.
+- `_cfg_float`/`_cfg_int` were defined twice in `err.py` (the later definitions
+  shadowed the earlier ones only after import), and `IDLE_TIMEOUT_MIN` froze
+  the budget at import time; both are gone.
+- **Every knob is stated once per layer.** The MLX port is `mlx_port`
+  (default 11500): err.py keeps `MLX_PORT`, the engine `_ERR_MLX_PORT`, and
+  `mlx_base_url` is now *derived* from it instead of repeating the port (it
+  stays available for a remote server, and the shipped conf no longer sets it).
+  `err.py --mlx-base-url` publishes the resolved URL for `err doctor`, which
+  used to parse `mlx_base_url` itself (ignoring `ERR_BASE_URL` and a trailing
+  slash). The fm port is read through `_err_conf_get` instead of a private grep
+  in `_err_fm_port`, and the fm sentinel ids live in `_ERR_FM_IDS` /
+  `FM_MODEL_IDS` with `_err_is_fm_id` instead of a literal `(system|pcc)`.
+- **Model load timeout is configurable** (`server_load_timeout_minutes`, 20):
+  one key bounds both the launch loop (was a literal `6000` × 0.2 s) and
+  `ensure`'s wait for an already-loading model (was a literal `600`, i.e. half
+  the launch budget, so `ensure` could give up on a load still in progress).
+- `idle_socket_grace_seconds` and `idle_timeout_pressure_minutes` are read when
+  a watchdog is armed instead of being frozen at import; the defensive ceiling
+  on a consumed suggestion in the launcher is a named constant
+  (`_ERR_SUGGEST_MAX`, mirroring err.py's `SUGGEST_BYTE_LIMIT`).
+- err.py's docstring no longer carries a second copy of the version (it said
+  `0.602` while `VERSION` said `0.603.0-rc3`); `VERSION` is the only one.
+
+### Earlier in 0.603.0
+
+#### rc3 — 2026-12-06
+
+##### Changed
 
 - **A verb is only a verb when the rest of the line is what it takes.**
   `err new command didn't work` used to run `err new` and silently throw the
@@ -29,7 +81,7 @@ All notable changes to err are documented here. Format follows
   prints no ids (empty stdout for scripts, `[]` for `--json`) and says on
   stderr where a first model comes from, instead of looking broken.
 
-### Fixed
+##### Fixed
 
 - **A bare launcher path in `~/.zshrc` is repaired, not left as a command.**
   The migration used to replace a non-quoted launcher line with just the path,
@@ -38,9 +90,9 @@ All notable changes to err are documented here. Format follows
   restores the canonical `test -f … && source …` line, with a regression test
   for the bare, quoted and unquoted shapes.
 
-## [0.603.0-rc2] - 2026-12-04
+#### rc2 — 2026-12-04
 
-### Fixed
+##### Fixed
 
 - **The prompt counter shows the conversation's context size, not cumulative
   usage.** Each request re-sends the history, so adding every request's
@@ -67,16 +119,16 @@ All notable changes to err are documented here. Format follows
   lookup expected a pinned `mlx-vlm==x.y.z` in `uv-receipt.toml`, which uv does
   not write; it now reads the tool env's `dist-info`.
 
-### Added
+##### Added
 
 - **`err update --deps`** also refreshes the mlx-vlm tool env
   (`uv tool install --upgrade mlx-vlm --with jinja2`) and reinstalls err's APC
   sitecustomize. The regular installer still never touches an existing tool
   env, so this is opt-in.
 
-## [0.603.0-rc1] - 2026-11-28
+#### rc1 — 2026-11-28
 
-### Added
+##### Added
 
 - **`err update`** — update err itself from inside the shell, listed right after
   `err cleanup` in the menu. A git checkout is fast-forwarded with
@@ -101,7 +153,7 @@ All notable changes to err are documented here. Format follows
   `err doctor` shows the watchdog state of a running server and re-arms an
   err-owned server that lost it.
 
-### Changed
+##### Changed
 
 - **A session is saved from its first answer.** One answer is now enough for
   `err resume` to list the conversation; before, a one-answer session sat in
@@ -145,7 +197,7 @@ All notable changes to err are documented here. Format follows
   for macOS 26 on Apple Silicon; the installer already refuses older systems,
   non-Apple-Silicon hardware, and non-Darwin hosts.
 
-### Fixed
+##### Fixed
 
 - **`err run apple-fm` followed by a question now uses the on-device model.**
   The run path recorded `last-model` but never rewrote `backend`, so with a

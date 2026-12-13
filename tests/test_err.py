@@ -39,6 +39,7 @@ def _shipped_conf():
 SHIPPED = _shipped_conf()
 EXPLAIN_PROMPT = SHIPPED["explain_system_prompt"]
 QUESTION_PROMPT = SHIPPED["question_system_prompt"]
+GENERAL_PROMPT = SHIPPED["general_system_prompt"]
 
 
 def check(condition, message):
@@ -342,6 +343,39 @@ def main():
               "history would receive a command that asks for more input: %r"
               % read(suggest_file))
         ok("suggestions are made zsh-safe")
+
+        # ── erq / --general: its own prompt and NO suggestion ──────────
+        # The general channel exists so a general answer cannot arm a command:
+        # even when the model ignores the prompt and prints a fenced block, the
+        # suggestion file must come out empty (and a stale one must be cleared).
+        gsid = str(uuid.uuid4())
+        with open(suggest_file, "w") as f:
+            f.write("rm -rf /\n")
+        state.reply = ("A monad is a way to chain computations.\n"
+                       "```sh\nbrew install monad\n```\n")
+        proc = run(["--general", "what is a monad"], {"_ERR_SESSION_ID": gsid})
+        check(proc.returncode == 0, f"general ask failed: {proc.stderr}")
+        request = state.requests[-1]
+        check(
+            request["messages"][0]["content"] == GENERAL_PROMPT,
+            "--general did not send general_system_prompt",
+        )
+        # Written in the positive (small models follow "explain in prose"
+        # better than prohibitions), so the stable property is that it asks
+        # for prose and NOT for the fenced example the question prompt wants.
+        check(
+            "prose" in GENERAL_PROMPT.lower()
+            and "fenced code block" not in GENERAL_PROMPT.lower(),
+            "the general prompt should ask for prose, not for a fenced block",
+        )
+        check(
+            request["messages"][0]["content"] != QUESTION_PROMPT,
+            "--general reused the question prompt",
+        )
+        check(read(suggest_file) == "",
+              "the general channel wrote a suggestion: %r" % read(suggest_file))
+        check("monad" in proc.stdout, "the general answer was not printed")
+        ok("erq: general prompt, never a suggestion")
 
         # ── captured output: what a command printed reaches the model ─
         state.reply = "The load is high on three processes."
@@ -901,6 +935,83 @@ def main():
                 kept.kill()
             kept.wait()
         ok("--idle 0 / --keep never reaps")
+
+        # err.conf is the only source of the budget, so `continuous_run = on`
+        # (and its spelling-free alias `idle_timeout_minutes = off`) must keep
+        # a server up with no launch flag at all — and --idle-budget is the ONE
+        # resolver `err doctor` asks, so it must say the same thing.
+        for spelling in ("continuous_run = on\nidle_timeout_minutes = 0.05\n",
+                         "idle_timeout_minutes = off\n"):
+            conf = os.path.join(wd, "continuous.conf")
+            with open(conf, "w") as f:
+                f.write(spelling)
+            proc = subprocess.Popen(["/bin/sleep", "120"])
+            try:
+                check(arm(proc.pid, env_extra={"ERR_CONF": conf}).returncode == 0,
+                      "arming a continuous watchdog failed")
+                time.sleep(2.0)            # > 3x the 0.05 min test budget
+                check(proc.poll() is None,
+                      "continuous run reaped the server: " + spelling.strip())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+            budget = subprocess.run(
+                [sys.executable, ERR_PY, "--idle-budget"], cwd=REPO,
+                env=dict(wd_env, ERR_CONF=conf), capture_output=True, text=True,
+                timeout=30,
+            )
+            check(budget.stdout.strip() == "never",
+                  "--idle-budget did not report continuous run: %r" % budget.stdout)
+        ok("continuous_run = on / idle_timeout_minutes = off never reap")
+
+        # ... and the same resolver reports the number, so doctor cannot show a
+        # different budget than the next launch will arm.
+        budget = subprocess.run(
+            [sys.executable, ERR_PY, "--idle-budget"], cwd=REPO, env=wd_env,
+            capture_output=True, text=True, timeout=30,
+        )
+        check(budget.stdout.strip() == "0.05",
+              "--idle-budget did not read err.conf: %r" % budget.stdout)
+        broken = os.path.join(wd, "broken.conf")
+        with open(broken, "w") as f:
+            f.write("continuous_run = off\n")
+        budget = subprocess.run(
+            [sys.executable, ERR_PY, "--idle-budget"], cwd=REPO,
+            env=dict(wd_env, ERR_CONF=broken), capture_output=True, text=True,
+            timeout=30,
+        )
+        check(budget.returncode == 2 and "idle_timeout_minutes" in budget.stderr,
+              "a conf with no idle budget must fail loudly, not default: %r/%r"
+              % (budget.returncode, budget.stderr))
+        proc = subprocess.Popen(["/bin/sleep", "120"])
+        try:
+            check(arm(proc.pid, env_extra={"ERR_CONF": broken}).returncode != 0,
+                  "a watchdog was armed from an unreadable budget")
+            time.sleep(1.0)
+            check(proc.poll() is None, "an unreadable budget reaped the server")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        ok("--idle-budget is the single source of the budget")
+
+        # The endpoint is one knob too: `mlx_port`. `mlx_base_url` is derived
+        # from it and only overrides for a remote server, so the shipped conf
+        # states the port once (an explicit 11500 in two keys is exactly how
+        # they drift apart).
+        port_conf = os.path.join(wd, "port.conf")
+        with open(port_conf, "w") as f:
+            f.write("mlx_port = 11555\nidle_timeout_minutes = 30\n")
+        proc = run(["--mlx-base-url"], {"ERR_CONF": port_conf, "ERR_BASE_URL": ""})
+        check(proc.stdout.strip() == "http://127.0.0.1:11555",
+              "mlx_base_url is not derived from mlx_port: %r" % proc.stdout)
+        with open(port_conf, "a") as f:
+            f.write("mlx_base_url = http://127.0.0.1:1234\n")
+        proc = run(["--mlx-base-url"], {"ERR_CONF": port_conf, "ERR_BASE_URL": ""})
+        check(proc.stdout.strip() == "http://127.0.0.1:1234",
+              "an explicit mlx_base_url did not win: %r" % proc.stdout)
+        ok("mlx_base_url is derived from mlx_port")
 
         # A connection that has just appeared buys the socket grace; a pooled
         # keep-alive socket that has been open past it does NOT, or one client

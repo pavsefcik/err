@@ -1,4 +1,4 @@
-# err v0.603.0-rc3 — internal contract
+# err v0.603.0 — internal contract
 
 Single source of truth for the seams between the three layers. Read before editing
 `err-launcher.zsh`, `err.py`, or `err-models.zsh`.
@@ -22,7 +22,7 @@ Single source of truth for the seams between the three layers. Read before editi
 | `err-models.zsh` | ported marv-mlx engine, run as a subprocess | `zsh err-models.zsh <verb> [args]` |
 | `lib/err-helpers.zsh` | engine helpers (sourced by `err-models.zsh` only) | `_err_*` |
 | `$ERR_STATE_DIR/err.conf` | the one config (seeded from the repo `err.conf`; `err config` opens it) | key = value |
-| `VERSION` | `0.603.0-rc3` | |
+| `VERSION` | `0.603.0` | |
 
 `ERR_STATE_DIR` defaults to `$HOME/.cache/err`. `~/.cache/marv` is the marv
 harness's and is never written by err; a first-run migration copies err's own
@@ -79,17 +79,33 @@ captured output locally without consuming that fresh context. Legacy
 
 ## Prompts — one definition, in err.conf
 
-The two system prompts (`explain_system_prompt`, `question_system_prompt`) live
-only in `$ERR_STATE_DIR/err.conf`. `err config` edits them; `err reset` restores
-the shipped text. `err.py` has no copy: a missing or empty key makes err refuse
-to answer. `err doctor` shows the prompt in force by asking
-`python3 err.py --prompt explain|question`, which emits `origin<TAB>text` — the
-lookup lives in one place (`effective_prompt`), so the engine never re-implements it.
+Three system prompts (`explain_system_prompt`, `question_system_prompt`,
+`general_system_prompt`) live only in `$ERR_STATE_DIR/err.conf`. `err config`
+edits them; `err reset` restores the shipped text. `err.py` has no copy: a
+missing or empty key makes err refuse to answer. `err doctor` shows the prompt
+in force by asking `python3 err.py --prompt explain|question|general`, which
+emits `origin<TAB>text` — the lookup lives in one place (`effective_prompt`),
+so the engine never re-implements it.
 
 ```
-explain_system_prompt  = …   in err.conf (err config edits it)
-question_system_prompt = …   in err.conf (err config edits it)
+explain_system_prompt  = …   `err wtf`      in err.conf (err config edits it)
+question_system_prompt = …   `err <q>`      in err.conf (err config edits it)
+general_system_prompt  = …   `erq <q>`      in err.conf (err config edits it)
 ```
+
+`erq` is a second entry point into the same ask path (`err.py --general`), not
+a second engine: same session, same backend, same history — only the system
+prompt differs. It is a *typed* command, like `err wtf`: it is shown in the
+menu header and is never a picker row, so the menu protocol stays
+`<verb>\t<rest>` re-dispatched through `err`.
+
+The general path never writes `_ERR_SUGGEST_FILE`, so a general answer cannot
+arm a command in the shell even if the model prints a fenced block; its prompt
+asks for plain prose (written in the positive: small models follow "explain
+in prose" better than prohibitions). `erq` also sends no last-command context and leaves
+`_err_fresh` untouched, so it cannot consume the record `err wtf` explains.
+`_err_is_ours` covers both names, or an `erq` call would become "the last
+command".
 
 The split is not cosmetic: the *question* prompt asks for one example command
 in a fenced block because `last_fenced_line()` feeds `_ERR_SUGGEST_FILE`, and
@@ -149,7 +165,7 @@ non-empty line under 400 bytes, it consumes it per `err.conf` → `suggest`:
 history entry), `ask` → `print -z` (prompt buffer), `off` → discarded. `_ERR_TOKENS_FILE`
 feeds `RPROMPT`.
 
-## Idle shutdown — nothing err starts runs forever
+## Idle shutdown — nothing err starts runs forever (unless you say so)
 
 Every server err starts is detached, so it also has to be able to die on its
 own. Each start path arms one idle watchdog: `err.py:ensure_running` (fm) and
@@ -170,8 +186,25 @@ all of these are true:
    net for clients err knows nothing about (curl, pi, an OpenAI SDK), because
    a server generating tokens always burns CPU.
 
-The timeout is `idle_timeout_minutes` (default 10), overridden per launch by
-`err run|swap --idle <minutes|Nm|Nh>` and disabled by `--keep` (`--idle 0`).
+The budget has **one source**: err.conf. `idle_budget_minutes()` in err.py is
+the only resolver, `err.py --idle-budget` publishes its answer (`never` or the
+number) for `err doctor` and the engine, and the engine keeps no copy of the
+number. A `_err_conf_get` + `${idle:-10}` pair in the engine used to be a
+second source, so doctor promised 10 minutes while the live conf said 30.
+
+```
+continuous_run       = off      (on = never stop; wins over the minutes)
+idle_timeout_minutes = 10       (0 / off / never → also never)
+```
+
+`err run|swap --idle <minutes|Nm|Nh>` overrides the minutes for one launch;
+`--keep` (`--idle 0`) arms no reaper at all and creates no heartbeat, so err
+will not own — or later adopt and reap — that server. A per-launch flag is
+captured when the watchdog is armed; editing err.conf does not change a server
+that is already up. A missing or unparseable budget is **not** defaulted:
+`--idle-budget` exits 2, the arm path refuses to spawn, and a running loop
+never reaps on a guess.
+
 Under macOS memory pressure (`kern.memorystatus_vm_pressure_level` >= 2) the
 limit drops to `idle_timeout_pressure_minutes` (default 1): the weights are the
 first thing worth giving back. The watchdog SIGTERMs the **listener** pid, logs
@@ -223,20 +256,33 @@ succeeds, so a failed download/load never takes down the model that works.
 Existing keys stay. Added:
 
 ```
-backend        = fm | mlx | pcc     (managed by `err run`/`err swap`;
-                                    mlx = the :11500 server)
-mlx_base_url   = http://127.0.0.1:11500
-idle_timeout_minutes = 10           (0 = never stop; --idle/--keep override)
+port           = 8080               (the fm server; one parser, `_err_conf_get`)
+mlx_port       = 11500              (the MLX endpoint err binds — a contract:
+                                    err.py's `backend = mlx`, the pi extension
+                                    and every OpenAI client read it)
+mlx_base_url   = (optional) full URL; defaults to http://127.0.0.1:<mlx_port>,
+                                    so the shipped conf does not restate the
+                                    port. Set it only for a remote server.
+server_load_timeout_minutes = 20    (bounds the launch wait AND `ensure`'s wait
+                                    for an already-loading model)
+backend        = fm | mlx | pcc     (managed by `err run`/`err swap`)
+idle_timeout_minutes = 10           (0/off = never; --idle/--keep override)
+continuous_run = off                (on = never stop a server err started)
 idle_timeout_pressure_minutes = 1   (idle limit under macOS memory pressure)
 idle_socket_grace_seconds = 60      (how long a new connection counts as use)
-mlx_autostart  = on                 (start the saved model when :11500 is down;
-                                    off = print "err run <model>" instead)
-idle_timeout_minutes = 10           (shut a server err started down when idle)
+mlx_autostart  = on                 (start the saved model when the endpoint is
+                                    down; off = print "err run <model>")
 explain_system_prompt = …           (required; err refuses to answer without it)
 question_system_prompt = …          (required; err refuses to answer without it)
 history_turns  = 6                  (verbatim turns kept in the window)
 suggest        = ask | history | off (what to do with the recommended command)
 ```
+
+Hidden resolver flags (internal, consumed by the engine and `err doctor` — never
+by users): `--idle-budget` prints the resolved idle budget (`never` or minutes),
+`--mlx-base-url` prints the resolved endpoint, `--prompt kind` prints the system
+prompt in force. They exist so a second layer never re-parses a key and invents
+its own default; `--idle-budget` also validates (exit 2) instead of guessing.
 
 ## Session file
 

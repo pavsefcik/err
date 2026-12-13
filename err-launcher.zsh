@@ -67,6 +67,10 @@ _ERR_TURNS_FILE="${_ERR_RUN_DIR}/turns.$$"
 _ERR_SUGGEST_FILE="${_ERR_RUN_DIR}/suggest.$$"
 _ERR_STDERR_FILE="${_ERR_RUN_DIR}/stderr.$$"
 _ERR_STDOUT_FILE="${ERR_PTY_CAPTURE_FILE:-${_ERR_RUN_DIR}/stdout.$$}"
+# Defensive ceiling on a consumed suggestion: err.py truncates what it writes to
+# SUGGEST_BYTE_LIMIT (400), so this only catches a corrupt or hand-edited file.
+# Each layer states it once; neither can read the other's constant.
+_ERR_SUGGEST_MAX=400
 # The destination is needed by err.py only; captured programs must not inherit it.
 typeset +x ERR_PTY_CAPTURE_FILE
 : > "$_ERR_SESSION_FILE"
@@ -310,7 +314,7 @@ _err_take_suggestion() {
   cmd="$(head -1 "$_ERR_SUGGEST_FILE" 2>/dev/null)"
   rm -f "$_ERR_SUGGEST_FILE" 2>/dev/null
   [[ -z "$cmd" ]] && return 0
-  (( ${#cmd} > 400 )) && return 0
+  (( ${#cmd} > _ERR_SUGGEST_MAX )) && return 0
   [[ -o interactive ]] || return 0
   mode="$(_err_suggest_mode)"
   case "$mode" in
@@ -334,13 +338,13 @@ _err_skip_exit=0     # set while err itself runs, so its $? can't clobber ours
 _err_consumed=0      # set once explained, so a second `err` doesn't repeat it
 _err_fresh=0         # 1 while the last command has not been talked about yet
 
-# Is this command line one of ours? `err` is aliased to `noglob err`, so the
-# line preexec sees carries that prefix — matching only "err" would let an err
-# call overwrite the last real command with itself.
+# Is this command line one of ours? `err` and `erq` are aliased to `noglob …`,
+# so the line preexec sees carries that prefix — matching only the bare name
+# would let an err call overwrite the last real command with itself.
 _err_is_ours() {
   local c="$1"
   c="${c#noglob }"
-  [[ "$c" == (err|err\ *) ]]
+  [[ "$c" == (err|erq|err\ *|erq\ *) ]]
 }
 
 typeset -g _ERR_PTY_COMMAND_ACTIVE=0
@@ -396,7 +400,7 @@ if [[ -n "${ZSH_VERSION:-}" ]]; then
     precmd_functions+=(_err_precmd)
   fi
 elif [[ -n "${BASH_VERSION:-}" ]]; then
-  trap 'if [[ "$BASH_COMMAND" != "err" ]]; then _err_last_cmd="$BASH_COMMAND"; _err_consumed=0; fi' DEBUG
+  trap 'if [[ "$BASH_COMMAND" != "err" && "$BASH_COMMAND" != "erq" ]]; then _err_last_cmd="$BASH_COMMAND"; _err_consumed=0; fi' DEBUG
   PROMPT_COMMAND="_err_precmd${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
 fi
 
@@ -408,6 +412,7 @@ fi
 # alias". Aliases are expanded at parse time, so this must run before the
 # definition below.
 unalias err 2>/dev/null || true
+unalias erq 2>/dev/null || true
 
 err() {
   local last_cmd="$_err_last_cmd"
@@ -507,6 +512,29 @@ err() {
   return $rc
 }
 
+# General question (`erq '<question>'`): the same engine and the same
+# conversation as `err`, with err.conf → general_system_prompt, and one hard
+# difference — it never writes the suggestion channel, so a general answer can
+# never arm a command in the shell. Same session, so `err wtf` followed by
+# `erq and why does that matter?` still has the context.
+erq() {
+  _err_skip_exit=1
+  if (( $# == 0 )); then
+    print -u2 "usage: erq '<question>'"
+    return 2
+  fi
+  # No last-command context: `erq` is not about the command you just ran, and
+  # leaving the record untouched keeps it available for a later `err wtf`.
+  _ERR_LAST_CMD=""
+  _ERR_LAST_EXIT=""
+  _ERR_LAST_FRESH=0
+  export _ERR_LAST_CMD _ERR_LAST_EXIT _ERR_LAST_FRESH
+  _err_py --general "$@"
+  local rc=$?
+  (( rc == 0 )) && _err_update_rprompt
+  return $rc
+}
+
 # Explain the last command (`err wtf`).
 _err_explain() {
   local last_cmd="$1"
@@ -557,3 +585,6 @@ _err_explain() {
 # line, so this only affects `err`. Syntax characters — ' " ( ) ; | & < > ! —
 # still need quoting: they are parsed before noglob can help.
 alias err='noglob err'
+# Same reason as `err`: `?`/`*`/`[` in a general question must reach the model
+# unexpanded, and syntax characters still need quoting.
+alias erq='noglob erq'

@@ -56,10 +56,11 @@ err                            the menu (bare)
 err -h                         the menu as well
 err help                       the menu, typed
 
-err // 0.603.0-rc3 // local MLX LLM runner
+err // 0.603.0 // local MLX LLM runner
 
 Available commands:
-       err 'question'         ask a question
+       err 'question'         ask a technical question
+       erq 'question'         ask a general question (never suggests a command)
        err wtf                ask to explain or correct your last command
        err help               show this menu
 
@@ -198,10 +199,12 @@ err owns the full local-model lifecycle:
   server err starts is detached (so the next `err` call, pi or an app on
   `:11500` finds it already loaded) and carries an idle watchdog: a request,
   generation (the server's CPU) or a *new* connection keeps it alive, and after
-  `idle_timeout_minutes` (default 10) of none it is stopped. A client that
-  holds a keep-alive socket open is not "using" it — that socket counts only for
-  `idle_socket_grace_seconds` (default 60). Under macOS memory pressure the
-  limit drops to `idle_timeout_pressure_minutes` (default 1), because the
+  `idle_timeout_minutes` of none it is stopped. **err.conf is the only source**
+  of that budget: `continuous_run = on` (or `idle_timeout_minutes = 0`/`off`)
+  turns reaping off entirely, for a box that should always answer. A client
+  that holds a keep-alive socket open is not "using" it — that socket counts
+  only for `idle_socket_grace_seconds` (default 60). Under macOS memory pressure
+  the limit drops to `idle_timeout_pressure_minutes` (default 1), because the
   weights are the first thing worth giving back. `--idle <minutes|1h>` overrides
   the timeout for one launch, `--keep` arms no watchdog at all, and every reap
   is logged to `logs/watchdog.log` — `err doctor` shows the watchdog state of a
@@ -236,7 +239,9 @@ Model weights are never in err's state: they live in the HuggingFace hub cache, 
 
 ## Use from any app
 
-`err run <model>` starts the model behind an OpenAI-compatible endpoint on port `11500`:
+`err run <model>` starts the model behind an OpenAI-compatible endpoint on port `11500`
+(`err.conf` → `mlx_port`; `mlx_base_url` is derived from it unless you point err
+at a remote server):
 
 ```sh
 err run mlx-community/Qwen3.5-4B-MLX-4bit
