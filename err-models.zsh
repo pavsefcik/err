@@ -2151,10 +2151,12 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
     print -r -- "err // ${ver:-?} // local MLX LLM runner"
     print -r -- ""
     print -r -- "Available commands:"
-    printf '       %-22s %s\n' "err 'question'" "ask a technical question"
-    printf '       %-22s %s\n' "erq 'question'" "ask a general question"
-    printf '       %-22s %s\n' "err wtf" "ask to explain or correct your last command"
-    printf '       %-22s %s\n' "err help" "show this menu"
+    printf '       %-24s %s\n' "err 'question'" "ask a technical question"
+    printf '       %-24s %s\n' "err -f <file> 'question'" "attach a file to the question"
+    printf '       %-24s %s\n' "err -g 'question'" "attach git status/diff/log"
+    printf '       %-24s %s\n' "erq 'question'" "ask a general question"
+    printf '       %-24s %s\n' "err wtf" "ask to explain or correct your last command"
+    printf '       %-24s %s\n' "err help" "show this menu"
   }
 
   _err_help_rows() {
@@ -2164,7 +2166,7 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
     while IFS= read -r spec; do
       [[ -z "$spec" ]] && continue
       cmd="${spec%%|*}"; desc="${spec#*|}"
-      printf '       %-22s %s\n' "$cmd" "$desc"
+      printf '       %-24s %s\n' "$cmd" "$desc"
     done < <(_err_help_specs)
   }
 
@@ -2194,7 +2196,7 @@ export HF_HUB_DISABLE_SHARED_BLOBS=1
     local spec cmd desc
     for spec in "${specs[@]}"; do
       cmd="${spec%%|*}"; desc="${spec#*|}"
-      rows+=( "$(printf '%-22s %s' "$cmd" "$desc")" )
+      rows+=( "$(printf '%-24s %s' "$cmd" "$desc")" )
       map[${rows[-1]}]="$cmd"
     done
     while true; do

@@ -146,6 +146,17 @@ _out=$(int_sh 'print "CTX_MARKER_9" >/dev/null; err "what just happened" >/dev/n
 last_has "the command I just ran" && ok "a question carries the last command as context" \
   || fail "a question carries the last command as context" "last request: $(last_dump)"
 
+# attached context flags reach the model through the real launcher
+print -r -- "ATTACHED_SMOKE_MARK" > "$_TMP/ctx.txt"
+_out=$(int_sh "err -f '$_TMP/ctx.txt' 'what is inside' >/dev/null")
+last_has "ATTACHED_SMOKE_MARK" \
+  && ok "err -f attaches a file" \
+  || fail "err -f attaches a file" "last request: $(last_dump)"
+_out=$(int_sh 'err -g "what changed" >/dev/null')
+last_has "git status:" \
+  && ok "err -g attaches git context" \
+  || fail "err -g attaches git context" "last request: $(last_dump)"
+
 # ── 4. the last model you ran is the one err answers from ─────────────
 print "model resolution"
 print -r -- "mock/model" > "$ERR_STATE_DIR/last-model"

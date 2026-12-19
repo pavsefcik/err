@@ -56,29 +56,31 @@ err                            the menu (bare)
 err -h                         the menu as well
 err help                       the menu, typed
 
-err // 0.603.0 // local MLX LLM runner
+err // 0.604.0 // local MLX LLM runner
 
 Available commands:
-       err 'question'         ask a technical question
-       erq 'question'         ask a general question (never suggests a command)
-       err wtf                ask to explain or correct your last command
-       err help               show this menu
+       err 'question'           ask a technical question
+       err -f <file> 'question' attach a file to the question
+       err -g 'question'        attach git status/diff/log
+       erq 'question'           ask a general question (never suggests a command)
+       err wtf                  ask to explain or correct your last command
+       err help                 show this menu
 
-       err new                start a fresh session
-       err resume             resume a session
-       err run <model>        start a model on port 11500
-       err swap <model>       swap to another model
-       err info               what is running, with details
-       err stop               stop the running model
-       err list               list installed models
-       err download <model>   download model(s)
-       err remove <model>     remove model(s)
-       err config             edit the config file
-       err reset              restore the shipped config (old one kept as .bak)
-       err cleanup            clear cached state
-       err update             update err (--deps: mlx-vlm too)
-       err doctor             check the install
-       err uninstall          remove err
+       err new                  start a fresh session
+       err resume               resume a session
+       err run <model>          start a model on port 11500
+       err swap <model>         swap to another model
+       err info                 what is running, with details
+       err stop                 stop the running model
+       err list                 list installed models
+       err download <model>     download model(s)
+       err remove <model>       remove model(s)
+       err config               edit the config file
+       err reset                restore the shipped config (old one kept as .bak)
+       err cleanup              clear cached state
+       err update               update err (--deps: mlx-vlm too)
+       err doctor               check the install
+       err uninstall            remove err
 ```
 
 `err`, `err -h` and `err help` open the same interactive menu: arrow to a
@@ -104,6 +106,15 @@ After a command, `err wtf` explains what it did — and, if it failed, why.
 `err <question>` answers technical or non-technical questions, with follow-ups
 kept in context by `err new` and `err resume`. `err record` (typed, not on the
 menu) shows the last command and captured output without contacting the model.
+
+**Attach context explicitly, or let the model look once.** `err -f <file>
+'question'` attaches one or more files (bounded, binary files skipped) and
+`err -g 'question'` attaches a small repository snapshot (`git status`, diff,
+recent commits) — gathered deterministically before anything contacts a model.
+Set `tools = look` in `err.conf` to let a question ask for one allowlisted
+read-only lookup (`ls`, `cat`, `git status|diff|log`) inside the current
+directory before answering; it stays off by default, is confined to `$PWD`,
+never runs a shell, and the model still only *suggests* commands.
 
 **Output reaches the model from PTY capture.** Set `capture = pty` in `err config`
 and open a new terminal shell. Commands keep a real TTY while err records the

@@ -117,6 +117,20 @@ def main():
               "ANSI terminal controls are removed from captured text")
         check(errmod.tail_output("q", 10, 1).endswith("q"), "tail_output char bound")
         check(errmod.build_ask_user("q") == "q", "a question with no command must stay bare")
+        check(errmod.parse_look_request("LOOK: git status") == "git status",
+              "a one-line LOOK request must parse")
+        check(errmod.parse_look_request("answer\nLOOK: git status") is None,
+              "LOOK mixed into prose must not execute")
+        check(errmod.parse_look_request("LOOK: git status\nmore") is None,
+              "LOOK with extra lines must not execute")
+        check(errmod.run_look("git status")[0], "git status should be allowed")
+        check(not errmod.run_look("rm -rf /")[0], "rm must be refused")
+        check(not errmod.run_look("cat /etc/passwd")[0],
+              "a path outside cwd must be refused")
+        check(not errmod.run_look("cat .env")[0], ".env must be refused")
+        check(not errmod.run_look("git push")[0], "git push must be refused")
+        check(not errmod.run_look("cat VERSION; rm x")[0],
+              "shell syntax must not pass the allowlist")
         check(
             errmod.first_fenced_line("Try:\n```bash\nls -la\n```\n") == "ls -la",
             "first fenced line extraction",
@@ -376,6 +390,69 @@ def main():
               "the general channel wrote a suggestion: %r" % read(suggest_file))
         check("monad" in proc.stdout, "the general answer was not printed")
         ok("erq: general prompt, never a suggestion")
+
+        # ── attached context: -f <file> and -g / --git ───────────────
+        ctx_file = os.path.join(tmp, "attached.txt")
+        with open(ctx_file, "w") as f:
+            f.write("ATTACHED_MARKER_42\nsecond line\n")
+        state.reply = "The file contains a marker."
+        proc = run(["--ask", "-f", ctx_file, "what is in the file"])
+        check(proc.returncode == 0, f"ask -f failed: {proc.stderr}")
+        user = state.requests[-1]["messages"][-1]["content"]
+        check("Attached context" in user, "-f did not label attached context")
+        check("ATTACHED_MARKER_42" in user, "-f file content missing")
+        check("Question: what is in the file" in user, "-f question missing")
+        request_count = len(state.requests)
+        proc = run(["--ask", "-f", os.path.join(tmp, "nope.txt"), "what is this"])
+        check(proc.returncode == 1, "a missing -f file should exit 1")
+        check(len(state.requests) == request_count, "missing -f contacted the model")
+        state.reply = "The repository has changes."
+        proc = run(["--ask", "-g", "what changed"])
+        check(proc.returncode == 0, f"ask -g failed: {proc.stderr}")
+        user = state.requests[-1]["messages"][-1]["content"]
+        check("Attached context" in user, "-g did not label attached context")
+        check("git status" in user, "-g missing git status")
+        ok("attached file and git context")
+
+        # ── tools = look: one bounded, allowlisted lookup ────────────
+        look_conf = os.path.join(tmp, "look.conf")
+        with open(look_conf, "w") as f:
+            f.write(read(os.path.join(REPO, "err.conf")).replace(
+                "tools = off", "tools = look"))
+        state.replies = ["LOOK: cat VERSION", "It is the version file."]
+        before = len(state.requests)
+        proc = run(["--ask", "how do I change the version"], {"ERR_CONF": look_conf})
+        check(proc.returncode == 0, f"look ask failed: {proc.stderr}")
+        check(len(state.requests) == before + 2, "look path should make two requests")
+        first = state.requests[-2]
+        check("LOOK:" in first["messages"][0]["content"],
+              "tools = look did not append look_prompt")
+        second = state.requests[-1]
+        last_user = second["messages"][-1]["content"]
+        check("Look result for `cat VERSION`" in last_user,
+              "look result note missing")
+        check("0." in last_user, "looked-up file content missing")
+        check("It is the version file." in proc.stdout, "final answer not printed")
+        check("LOOK: cat VERSION" not in proc.stdout,
+              "the raw LOOK request must not be printed as an answer")
+        # A refused lookup is reported and never executed; the model is told.
+        state.replies = ["LOOK: cat /etc/passwd", "I cannot read that."]
+        before = len(state.requests)
+        proc = run(["--ask", "read the password file"], {"ERR_CONF": look_conf})
+        check(proc.returncode == 0, f"refused look ask failed: {proc.stderr}")
+        check(len(state.requests) == before + 2, "refused look should still answer")
+        check("refused look" in proc.stderr, "refusal should be visible on stderr")
+        last_user = state.requests[-1]["messages"][-1]["content"]
+        check(last_user.startswith("Look refused"), "model not told about refusal")
+        check("root:" not in last_user, "refused lookup leaked file content")
+        # Depth one: a second LOOK is treated as prose, never executed again.
+        state.replies = ["LOOK: cat VERSION", "LOOK: git status"]
+        before = len(state.requests)
+        proc = run(["--ask", "chain a look"], {"ERR_CONF": look_conf})
+        check(proc.returncode == 0, f"second look ask failed: {proc.stderr}")
+        check(len(state.requests) == before + 2,
+              "look depth exceeded one lookup")
+        ok("tools = look: allowlist, refusal, depth one")
 
         # ── captured output: what a command printed reaches the model ─
         state.reply = "The load is high on three processes."

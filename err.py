@@ -8,6 +8,7 @@ not here: one copy, read by the engine and `err version`.
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -1498,8 +1499,13 @@ def http_error_detail(body: str) -> tuple:
 MODEL_LOAD_RETRY_SECONDS = 600
 
 
-def stream_chat(messages: list, base_url: str, model_id: str) -> tuple:
-    """Stream one chat completion. Returns (text, tokens); text is None on failure."""
+def stream_chat(messages: list, base_url: str, model_id: str,
+                emit: bool = True) -> tuple:
+    """Stream one chat completion. Returns (text, tokens); text is None on failure.
+
+    `emit=False` buffers the answer instead of writing it to stdout, so the
+    look path can inspect it before deciding whether it is for the user.
+    """
     payload = json.dumps(
         {
             "model": model_id,
@@ -1535,7 +1541,8 @@ def stream_chat(messages: list, base_url: str, model_id: str) -> tuple:
                     # The retry spinner owned the current line; hand it back.
                     spinner.stop("ready %s on %s" % (model_id, base_url))
                     spinner = None
-                print(answer_prefix(), end="", flush=True)
+                if emit:
+                    print(answer_prefix(), end="", flush=True)
                 for raw_line in resp:
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line.startswith("data: "):
@@ -1556,14 +1563,16 @@ def stream_chat(messages: list, base_url: str, model_id: str) -> tuple:
                     delta = choices[0].get("delta", {}).get("content", "")
                     if delta:
                         collected.append(delta)
-                        print(delta, end="", flush=True)
+                        if emit:
+                            print(delta, end="", flush=True)
 
             full = "".join(collected)
             cleaned = strip_thinking(full)
-            if cleaned != full:
-                # reprint cleaned version
-                print("\r\033[K" + answer_prefix() + cleaned, end="")
-            print()
+            if emit:
+                if cleaned != full:
+                    # reprint cleaned version
+                    print("\r\033[K" + answer_prefix() + cleaned, end="")
+                print()
             tokens = usage_total if usage_total is not None else len(cleaned) // 4
             return cleaned, tokens
         except urllib.error.HTTPError as e:
@@ -1611,6 +1620,8 @@ def effective_prompt(kind: str) -> tuple:
         key = "question_system_prompt"
     elif kind == "general":
         key = "general_system_prompt"
+    elif kind == "look":
+        key = "look_prompt"
     else:
         raise ValueError("unknown prompt kind: %s" % kind)
     text = CFG.get(key, "").strip()
@@ -1683,6 +1694,259 @@ def read_capture_file(name: str) -> str:
 def captured_output() -> str:
     """The last command's output, from the capture file."""
     return read_capture_file("_ERR_STDOUT_FILE")
+
+
+# ── attached context (err -f / err -g) ─────────────────────────────
+# Deterministic, bounded context the *user* asks err to attach with -f <file>
+# or -g/--git. No model output is involved: the shell-side request decides
+# what is read, and every source is capped so a question cannot turn into a
+# log dump. This is the honest alternative to a tool loop.
+CONTEXT_FILE_CHARS = 4000
+CONTEXT_TOTAL_CHARS = 8000
+CONTEXT_GIT_PART_CHARS = 2500
+GIT_TIMEOUT_SECONDS = 5
+
+
+def truncate_context(text: str, max_chars: int) -> str:
+    """Bound one context block with a visible truncation marker."""
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars].rstrip() + "\n… (truncated)"
+
+
+def read_context_file(path: str) -> str:
+    """Contents of a user-named file, bounded and safe for a binary blob."""
+    expanded = os.path.expanduser(path)
+    with open(expanded, "rb") as f:
+        data = f.read(CONTEXT_FILE_CHARS * 4 + 1)
+    if b"\x00" in data[:4096]:
+        return "(binary file omitted)"
+    text = data.decode("utf-8", "replace")
+    return truncate_context(text.strip(), CONTEXT_FILE_CHARS)
+
+
+def _run_git_readonly(argv: list, cwd: str) -> str:
+    """Run one read-only git command; returns combined output or ''."""
+    env = os.environ.copy()
+    env["GIT_OPTIONAL_LOCKS"] = "0"   # status must not refresh/write .git/index
+    env["GIT_PAGER"] = "cat"
+    env["PAGER"] = "cat"
+    try:
+        proc = subprocess.run(
+            argv, cwd=cwd, env=env, capture_output=True, text=True,
+            timeout=GIT_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    out = (proc.stdout or "") + (proc.stderr or "")
+    return out.strip()
+
+
+def collect_git_context(cwd: str = "") -> str:
+    """A small, deterministic snapshot of the repository for one question.
+
+    status + diff --stat + diff + the last few commits, each bounded. Returns
+    '' when the directory is not a git work tree (the caller turns that into a
+    loud error: the user explicitly asked for git context).
+    """
+    cwd = cwd or os.getcwd()
+    status = _run_git_readonly(
+        ["git", "--no-pager", "status", "--short", "--branch"], cwd)
+    if not status or "fatal:" in status.lower():
+        return ""
+    parts = [("git status", status, CONTEXT_GIT_PART_CHARS)]
+    for label, argv in (
+        ("git diff --stat", ["git", "--no-pager", "diff", "--stat"]),
+        ("git diff", ["git", "--no-pager", "diff", "--no-color"]),
+        ("recent commits", ["git", "--no-pager", "log", "-n", "5", "--oneline"]),
+    ):
+        out = _run_git_readonly(argv, cwd)
+        if out:
+            parts.append((label, out, CONTEXT_GIT_PART_CHARS))
+    chunks = []
+    for label, text, cap in parts:
+        chunks.append("%s:\n%s" % (label, truncate_context(text, cap)))
+    return truncate_context("\n\n".join(chunks), CONTEXT_TOTAL_CHARS)
+
+
+def collect_attached_context(files: list, use_git: bool, cwd: str = "") -> str:
+    """Build the attached context block, or raise ValueError on a bad source."""
+    cwd = cwd or os.getcwd()
+    chunks = []
+    for path in files:
+        try:
+            body = read_context_file(path)
+        except OSError as exc:
+            raise ValueError("cannot read %s: %s" % (path, exc.strerror or exc))
+        chunks.append("File: %s\n%s" % (path, body))
+    if use_git:
+        git = collect_git_context(cwd)
+        if not git:
+            raise ValueError("not a git repository (or git is not available)")
+        chunks.append(git)
+    return truncate_context("\n\n".join(chunks), CONTEXT_TOTAL_CHARS)
+
+
+# ── bounded look (tools = look) ────────────────────────────────────
+# One model-initiated read-only inspection, max depth 1. The allowlist is
+# closed and parsed by err.py (never a shell string): ls, cat, git status,
+# git diff [--stat|--name-only], git log. Paths are confined to $PWD and
+# common secret files are refused. The model's output is data, not commands.
+LOOK_MAX_CHARS = 4000
+LOOK_MAX_LINES = 80
+LOOK_MAX_BYTES = 65536
+LOOK_TIMEOUT_SECONDS = 5
+LOOK_DENY_NAMES = (".env", ".npmrc", ".netrc", ".git-credentials")
+LOOK_DENY_DIRS = (".ssh", ".aws", ".gnupg")
+LOOK_DENY_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
+
+
+def look_mode() -> str:
+    """`err.conf` → tools: off (default) or look. Unknown values are loud."""
+    raw = _cfg_str("tools", "off").lower()
+    if raw in ("", "off", "none", "no", "0", "false"):
+        return "off"
+    if raw == "look":
+        return "look"
+    print("err: tools = '%s' in %s is not supported (use off or look)"
+          % (raw, conf_path()), file=sys.stderr)
+    sys.exit(2)
+
+
+def parse_look_request(text: str):
+    """The spec from a one-line `LOOK: <command>` reply, else None."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return None
+    lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return None
+    match = re.match(r"^LOOK:\s*(.+)$", lines[0])
+    if not match:
+        return None
+    return match.group(1).strip()
+
+
+def _look_path(raw: str, cwd: str):
+    """(realpath, None) when `raw` stays inside `cwd` and is not a secret."""
+    if not raw or raw.startswith("-"):
+        return None, "path missing or starts with '-'"
+    expanded = os.path.expanduser(raw)
+    candidate = expanded if os.path.isabs(expanded) else os.path.join(cwd, expanded)
+    root = os.path.realpath(cwd)
+    real = os.path.realpath(candidate)
+    if real != root and not real.startswith(root + os.sep):
+        return None, "path must stay inside the current directory"
+    rel = os.path.relpath(real, root)
+    parts = [] if rel == "." else rel.split(os.sep)
+    base = parts[-1] if parts else ""
+    if any(part in LOOK_DENY_DIRS for part in parts):
+        return None, "path is in a denied directory"
+    if base in LOOK_DENY_NAMES or base.startswith(".env.") \
+            or base.endswith(LOOK_DENY_SUFFIXES) or base.startswith("id_rsa"):
+        return None, "path looks like a secret file"
+    return real, None
+
+
+def bound_look_output(text: str) -> str:
+    text = ANSI_RE.sub("", text or "")
+    lines = text.splitlines()
+    truncated = False
+    if len(lines) > LOOK_MAX_LINES:
+        lines = lines[:LOOK_MAX_LINES]
+        truncated = True
+    out = "\n".join(lines).strip()
+    if len(out) > LOOK_MAX_CHARS:
+        out = out[:LOOK_MAX_CHARS].rstrip()
+        truncated = True
+    if truncated:
+        out += "\n… (truncated)"
+    return out
+
+
+def _run_look_argv(argv: list, cwd: str):
+    env = os.environ.copy()
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_PAGER"] = "cat"
+    env["PAGER"] = "cat"
+    try:
+        proc = subprocess.run(
+            argv, cwd=cwd, env=env, capture_output=True, text=True,
+            timeout=LOOK_TIMEOUT_SECONDS,
+        )
+    except FileNotFoundError:
+        return False, "command not found: %s" % argv[0]
+    except subprocess.TimeoutExpired:
+        return False, "command timed out"
+    except OSError as exc:
+        return False, "command failed: %s" % exc
+    out = (proc.stdout or "") + (proc.stderr or "")
+    out = bound_look_output(out)
+    if not out:
+        out = "(no output)" if proc.returncode == 0 else "(exit %d)" % proc.returncode
+    return True, out
+
+
+def run_look(spec: str, cwd: str = "") -> tuple:
+    """Execute one allowlisted read-only lookup. Returns (ok, text/refusal)."""
+    cwd = cwd or os.getcwd()
+    if len(spec) > 400:
+        return False, "command too long"
+    try:
+        tokens = shlex.split(spec, posix=True)
+    except ValueError as exc:
+        return False, "cannot parse command: %s" % exc
+    if not tokens:
+        return False, "empty command"
+    if "\n" in spec or "\r" in spec:
+        return False, "command must be one line"
+    cmd = tokens[0]
+
+    if cmd == "ls":
+        if len(tokens) > 2:
+            return False, "ls takes at most one path"
+        raw = tokens[1] if len(tokens) == 2 else "."
+        real, err = _look_path(raw, cwd)
+        if err:
+            return False, err
+        return _run_look_argv(["ls", "-la", real], cwd)
+
+    if cmd == "cat":
+        if len(tokens) != 2:
+            return False, "cat takes exactly one path"
+        real, err = _look_path(tokens[1], cwd)
+        if err:
+            return False, err
+        if not os.path.isfile(real):
+            return False, "not a regular file"
+        try:
+            with open(real, "rb") as f:
+                data = f.read(LOOK_MAX_BYTES)
+        except OSError as exc:
+            return False, "cannot read file: %s" % (exc.strerror or exc)
+        if b"\x00" in data[:4096]:
+            return True, "(binary file omitted)"
+        text = data.decode("utf-8", "replace")
+        if len(data) >= LOOK_MAX_BYTES:
+            text += "\n… (truncated)"
+        return True, bound_look_output(text)
+
+    if cmd == "git":
+        if len(tokens) < 2:
+            return False, "git lookup needs status, diff or log"
+        sub = tokens[1]
+        if sub == "status" and len(tokens) == 2:
+            argv = ["git", "--no-pager", "status", "--short", "--branch"]
+        elif sub == "diff" and len(tokens) in (2, 3) \
+                and (len(tokens) == 2 or tokens[2] in ("--stat", "--name-only")):
+            argv = ["git", "--no-pager", "diff", "--no-color"] + tokens[2:]
+        elif sub == "log" and len(tokens) == 2:
+            argv = ["git", "--no-pager", "log", "-n", "10", "--oneline"]
+        else:
+            return False, "allowed git lookups: status, diff [--stat|--name-only], log"
+        return _run_look_argv(argv, cwd)
+
+    return False, "allowed commands: ls, cat, git status|diff|log"
 
 
 def cmd_record() -> None:
@@ -1802,31 +2066,40 @@ def run_explain() -> None:
 
 
 def build_ask_user(question: str, cmd: str = "", exit_code: int = -1,
-                   output_content: str = "") -> str:
+                   output_content: str = "", attached_context: str = "") -> str:
     """The question, carrying the command just run as context when there is one.
 
     Without it a follow-up like "what is going on?" answers from nothing: the
-    launcher exports the last command for exactly this reason.
+    launcher exports the last command for exactly this reason. Attached file
+    or repository context (`err -f` / `err -g`) is appended separately.
     """
-    if not cmd:
+    if not cmd and not attached_context:
         return question
-    lines = ["Context — the command I just ran:", "Command: " + cmd]
-    if exit_code == 0:
-        lines.append("Exit code: 0 (success)")
-    elif exit_code > 0:
-        lines.append(f"Exit code: {exit_code} (failure)")
-    else:
-        lines.append("Exit code: unknown")
-    output = tail_output(output_content)
-    if output:
-        lines.append("Output (last lines):")
-        lines.append(output)
+    lines = []
+    if cmd:
+        lines = ["Context — the command I just ran:", "Command: " + cmd]
+        if exit_code == 0:
+            lines.append("Exit code: 0 (success)")
+        elif exit_code > 0:
+            lines.append(f"Exit code: {exit_code} (failure)")
+        else:
+            lines.append("Exit code: unknown")
+        output = tail_output(output_content)
+        if output:
+            lines.append("Output (last lines):")
+            lines.append(output)
+    if attached_context:
+        if lines:
+            lines.append("")
+        lines.append("Attached context (requested for this question):")
+        lines.append(attached_context)
     lines.append("")
     lines.append("Question: " + question)
     return "\n".join(lines)
 
 
-def run_ask(question: str, general: bool = False) -> None:
+def run_ask(question: str, general: bool = False, files: list = None,
+            use_git: bool = False) -> None:
     """Answer a freeform question. `general` is `erq`'s mode.
 
     Same session, same backend, different system prompt — and one hard rule:
@@ -1836,6 +2109,26 @@ def run_ask(question: str, general: bool = False) -> None:
     """
     kind = "general" if general else "question"
     effective_prompt(kind)  # fail before any model is started
+
+    attached = ""
+    if not general and (files or use_git):
+        try:
+            attached = collect_attached_context(files or [], use_git)
+        except ValueError as exc:
+            print("err: %s" % exc, file=sys.stderr)
+            sys.exit(1)
+
+    tools = "off" if general else look_mode()
+    look_prompt = ""
+    if tools == "look":
+        look_prompt = _cfg_str("look_prompt")
+        if not look_prompt:
+            print("err: look_prompt is missing or empty in %s (required when tools = look)"
+                  % conf_path(), file=sys.stderr)
+            print("     run `err reset` to restore the shipped config, or `err config` to edit it",
+                  file=sys.stderr)
+            sys.exit(1)
+
     base_url, model_id = prepare_backend()
 
     # Only a command that literally just ran is context; after an err call the
@@ -1847,16 +2140,40 @@ def run_ask(question: str, general: bool = False) -> None:
         exit_code = _safe_int(os.environ.get("_ERR_LAST_EXIT", "-1"), -1)
     output_content = captured_output() if fresh else ""
     user_content = build_ask_user(question, cmd if fresh else "", exit_code,
-                                  output_content)
+                                  output_content, attached)
 
     sid = current_session_id()
     system_prompt = effective_prompt(kind)[1]
+    if look_prompt:
+        system_prompt = system_prompt + "\n\n" + look_prompt
     messages = conversation_messages(system_prompt, sid, user_content)
 
     clear_suggest_file()
-    answer, tokens = stream_chat(messages, base_url, model_id)
-    if answer is None:
-        sys.exit(1)
+    if tools == "look":
+        # Buffer the first reply: if it is a LOOK request it must never be
+        # printed as an answer. Depth is one — the follow-up is final.
+        answer, tokens = stream_chat(messages, base_url, model_id, emit=False)
+        if answer is None:
+            sys.exit(1)
+        spec = parse_look_request(answer)
+        if spec:
+            ok_look, result = run_look(spec)
+            if ok_look:
+                note = "Look result for `%s`:\n%s" % (spec, result)
+            else:
+                print("err: refused look: %s" % result, file=sys.stderr)
+                note = "Look refused: %s" % result
+            messages.append({"role": "assistant", "content": answer})
+            messages.append({"role": "user", "content": note})
+            answer, tokens = stream_chat(messages, base_url, model_id)
+            if answer is None:
+                sys.exit(1)
+        else:
+            print(answer_prefix() + answer)
+    else:
+        answer, tokens = stream_chat(messages, base_url, model_id)
+        if answer is None:
+            sys.exit(1)
     if not general:
         write_suggest_file(answer)
     suggested = "" if general else (last_fenced_line(answer) or "")
@@ -2256,8 +2573,8 @@ def main() -> None:
         # `err doctor` can show what is actually answering instead of guessing
         # from err.conf (which may override nothing at all).
         kind = args[1] if len(args) > 1 else "explain"
-        if kind not in ("explain", "question", "general"):
-            print("usage: err.py --prompt explain|question|general", file=sys.stderr)
+        if kind not in ("explain", "question", "general", "look"):
+            print("usage: err.py --prompt explain|question|general|look", file=sys.stderr)
             sys.exit(2)
         origin, text = effective_prompt(kind)
         print("%s\t%s" % (origin, text))
@@ -2293,8 +2610,37 @@ def main() -> None:
         cmd_delete()
         return
 
+    files = []
+    use_git = False
     if verb == "--ask":
-        question = " ".join(args[1:])
+        rest = args[1:]
+        i = 0
+        while i < len(rest):
+            item = rest[i]
+            if item == "--":
+                i += 1
+                break
+            if item in ("-f", "--file"):
+                if i + 1 >= len(rest):
+                    print("usage: err [-f <file>]... [-g] <question>", file=sys.stderr)
+                    sys.exit(2)
+                files.append(rest[i + 1])
+                i += 2
+                continue
+            if item.startswith("--file="):
+                value = item.split("=", 1)[1]
+                if not value:
+                    print("usage: err [-f <file>]... [-g] <question>", file=sys.stderr)
+                    sys.exit(2)
+                files.append(value)
+                i += 1
+                continue
+            if item in ("-g", "--git"):
+                use_git = True
+                i += 1
+                continue
+            break
+        question = " ".join(rest[i:])
     elif verb == "--general":
         question = " ".join(args[1:])
     else:
@@ -2304,7 +2650,7 @@ def main() -> None:
         print("usage: err <question> | erq <question>", file=sys.stderr)
         sys.exit(2)
 
-    run_ask(question, general=(verb == "--general"))
+    run_ask(question, general=(verb == "--general"), files=files, use_git=use_git)
 
 
 if __name__ == "__main__":

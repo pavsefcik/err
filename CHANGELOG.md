@@ -3,6 +3,27 @@
 All notable changes to err are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.604.0] - 2026-12-13
+
+### Added
+
+- **Attached context for `err <question>`: `-f <file>` and `-g` / `--git`.**
+  Deterministic, bounded context gathered by err.py before any model is
+  contacted. `-f` attaches one or more files (up to 4000 chars each; binary
+  files are noted and skipped); `-g` attaches a repository snapshot (`git
+  status`, `diff --stat`, `diff`, last five commits). Missing files and
+  non-repositories fail loudly with exit 1 before starting a server. Total
+  context is capped at 8000 chars; `--` ends flag parsing.
+- **Opt-in bounded `LOOK` (`tools = look`, default off).** One model-initiated
+  read-only lookup, max depth 1: the model replies `LOOK: <command>`, err
+  validates it against a closed allowlist (`ls [path]`, `cat <path>`, `git
+  status`, `git diff [--stat|--name-only]`, `git log`) and executes it without
+  a shell, confined to `$PWD` with secret-file filtering and output caps, then
+  asks the model once for the final answer. Refusals are visible on stderr and
+  sent back to the model; a second `LOOK:` is treated as prose. `look_prompt` in
+  err.conf carries the protocol instruction (required when enabled); `erq`
+  never enables it and the suggestion/confirmation seam is unchanged.
+
 ## [0.603.0] - 2026-12-13
 
 ### Added

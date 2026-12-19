@@ -1,4 +1,4 @@
-# err v0.603.0 — internal contract
+# err v0.604.0 — internal contract
 
 Single source of truth for the seams between the three layers. Read before editing
 `err-launcher.zsh`, `err.py`, or `err-models.zsh`.
@@ -22,7 +22,7 @@ Single source of truth for the seams between the three layers. Read before editi
 | `err-models.zsh` | ported marv-mlx engine, run as a subprocess | `zsh err-models.zsh <verb> [args]` |
 | `lib/err-helpers.zsh` | engine helpers (sourced by `err-models.zsh` only) | `_err_*` |
 | `$ERR_STATE_DIR/err.conf` | the one config (seeded from the repo `err.conf`; `err config` opens it) | key = value |
-| `VERSION` | `0.603.0` | |
+| `VERSION` | `0.604.0` | |
 
 `ERR_STATE_DIR` defaults to `$HOME/.cache/err`. `~/.cache/marv` is the marv
 harness's and is never written by err; a first-run migration copies err's own
@@ -43,6 +43,7 @@ didn't work` asks about `new command didn't work`; it does not start a session.
 | `err` · `-h` `--help` `help` | `err-models.zsh helpmenu` (the interactive menu; rows printed off a TTY) |
 | `err wtf` | `err.py` (explain last command) |
 | `err <anything else>` | `err.py --ask "<text>"` |
+| `err -f <file> <question>` · `err -g <question>` | `err.py --ask` (attached file/git context, built before any model starts) |
 | `err new` · `resume [n]` | `err.py` (session verbs) |
 | `err run` `swap` `stop` `list` `info` `download` `remove` `config` `cleanup` `update` `uninstall` `doctor` `version` (`ls`/`rm` aliases) | `err-models.zsh` (same verb, same args) |
 | `ensure <model>` | `err-models.zsh`, **hidden** — called by err.py, never by a user |
@@ -91,6 +92,8 @@ so the engine never re-implements it.
 explain_system_prompt  = …   `err wtf`      in err.conf (err config edits it)
 question_system_prompt = …   `err <q>`      in err.conf (err config edits it)
 general_system_prompt  = …   `erq <q>`      in err.conf (err config edits it)
+look_prompt            = …   appended to the question prompt only when
+                              `tools = look`; required then, also in err.conf
 ```
 
 `erq` is a second entry point into the same ask path (`err.py --general`), not
@@ -125,6 +128,33 @@ may leave an interactive zsh at `dquote>` or evaluate as an event reference.
 `err.conf` → `prompt_success` / `prompt_not_found` / `prompt_fail` /
 `prompt_unknown` are **not** system prompts: `build_explain_user` appends one of
 them to the user message depending on the exit code.
+
+## Context and the bounded look
+
+Two kinds of extra context exist for the question path, and both are explicit:
+
+- **Attached context (`err -f <file>`, `err -g`).** Deterministic and gathered
+  by err.py *before* any model/server starts. `-f`/`--file` may repeat and reads
+  at most `CONTEXT_FILE_CHARS` (4000) per file (binary files are noted and
+  skipped); `-g`/`--git` runs read-only `git status --short --branch`, `diff
+  --stat`, `diff --no-color` and `log -n 5 --oneline`, each bounded, with
+  `GIT_OPTIONAL_LOCKS=0` so status never writes the index. Total attached
+  context is capped at `CONTEXT_TOTAL_CHARS` (8000). Errors (missing file, not
+  a repo) exit 1 before the model is contacted. Flags are only parsed before
+  the question; `--` ends them. `erq` does not take these flags.
+- **Bounded look (`tools = look` in err.conf, off by default).** One optional
+  model-initiated read-only request, max depth 1. The model must reply with
+  exactly one line `LOOK: <command>` (buffered before printing; any other reply
+  is printed normally). `run_look` parses it with `shlex.split`, never a shell,
+  against a closed allowlist: `ls [path]`, `cat <path>`, `git status`,
+  `git diff [--stat|--name-only]`, `git log`. Paths are resolved to their real
+  path and confined to `$PWD`; `.env*`, `.npmrc`, `.netrc`,
+  `.git-credentials`, `.ssh`/`.aws`/`.gnupg`, `*.pem`/`*.key`/`*.p12`, `id_rsa*`
+  and binaries are refused. Output is capped (4000 chars / 80 lines, 64 KiB
+  read, 5 s timeout). A refusal is printed to stderr and sent to the model as
+  text; a second `LOOK:` in the follow-up is treated as prose and never run.
+  `look_prompt` is appended to the system prompt for this path only, and a
+  missing/empty `look_prompt` makes err refuse to answer. `erq` never enables it.
 
 ## Env passed to err.py
 
@@ -276,6 +306,9 @@ explain_system_prompt = …           (required; err refuses to answer without i
 question_system_prompt = …          (required; err refuses to answer without it)
 history_turns  = 6                  (verbatim turns kept in the window)
 suggest        = ask | history | off (what to do with the recommended command)
+tools          = off | look         (bounded read-only look, depth 1; default off)
+look_prompt    = …                  (required when tools = look; appended to the
+                                     question prompt)
 ```
 
 Hidden resolver flags (internal, consumed by the engine and `err doctor` — never

@@ -14,6 +14,7 @@ class MockState:
     def __init__(self):
         self.requests = []
         self.reply = "OK."
+        self.replies = []  # optional FIFO of replies before falling back to reply
         self.usage_total = None  # None => omit usage, forcing client-side estimate
         # mlx-vlm facts: /health reports model_ready (None => no /health at all,
         # i.e. an older/other OpenAI server), and startup preload rejects the
@@ -83,7 +84,7 @@ def make_handler(state):
                 self.wfile.write(b"data: " + json.dumps(payload).encode() + b"\n\n")
                 self.wfile.flush()
 
-            reply = state.reply
+            reply = state.replies.pop(0) if state.replies else state.reply
             for start in range(0, len(reply), 4):
                 send({"choices": [{"delta": {"content": reply[start:start + 4]}, "index": 0}]})
             if state.usage_total is not None:
